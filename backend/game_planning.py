@@ -37,3 +37,14 @@ def after_decision(active, decision):
     if isinstance(update, str) and update.strip():
         return update.strip()
     return active
+
+def pre_action_clock(seconds_left, estimated_finish, reserve=0, best_effort=False):
+    """Evaluate at execution time. Elapsed deliberation/wait is already on the clock."""
+    if seconds_left is None or seconds_left <= 0:
+        return dict(action='replan', reason='clock-unavailable-or-expired', secondsLeft=seconds_left)
+    need=(max(0,estimated_finish)+max(0,reserve)) if estimated_finish is not None else None
+    short=need is not None and seconds_left < need
+    return dict(action='replan' if short and not best_effort else 'proceed',
+                reason='insufficient-time' if short else 'no-sample' if need is None else 'within-estimate',
+                secondsLeft=seconds_left, estimatedFinish=estimated_finish, reserve=reserve,
+                estimatedNeed=need, bestEffort=best_effort)
