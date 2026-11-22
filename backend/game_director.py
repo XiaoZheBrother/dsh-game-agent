@@ -145,6 +145,8 @@ class GameDirector:
         self.lock = threading.RLock()
         self.writer = threading.Lock()
         self.pending = []
+        from game_commentary import GameCommentary
+        self.commentary = GameCommentary()
         self.replies = []
         self.enabled = False
         self.mode = 'chat'
@@ -217,6 +219,7 @@ class GameDirector:
                 return None
             # Reserve immediately, before classification; invalidate any in-flight autonomous plan.
             self.pending.append(dict(id=event_id, uid=identity(uid), name=str(name)[:40], text=text, received=time.time()))
+            self.commentary.take(viewer_waiting=True)
             self.epoch += 1
         return event_id
 
@@ -233,7 +236,8 @@ class GameDirector:
             now=time.time()
             if self.consumer != consumer and self.consumer_until > now: return None
             self.consumer, self.consumer_until = consumer, now + 120
-            if not self.replies: return None
+            if not self.replies:
+                return self.commentary.take(viewer_waiting=bool(self.pending or self.reply_jobs.unfinished_tasks))
             first = self.replies.pop(0)
             selected = take_same_viewer(self.replies, first, lambda r:r['comment'].get('uid'),limit=3)
             if len(selected)==1: return first
@@ -497,6 +501,10 @@ class GameDirector:
             if item:
                 # Immutable evidence goes to a separate worker; never hold up the next order.
                 self.queue_reply(item, 'report', (intent, plan, receipt, before, after), 'command', evidence=event_id)
+            elif not local_plan:
+                with self.lock:
+                    if not self.pending and self.enabled:
+                        self.commentary.offer(plan.get('commentary'), evidence=event_id)
             self.steps_since_review += 1
             if self.steps_since_review >= 12 and not self.pending:
                 self.status = '整理刚才的经验'
