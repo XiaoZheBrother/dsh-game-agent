@@ -32,10 +32,14 @@ class Objectives:
     def context(self,view):
         session=view['sessionId']
         with self.store.connect() as db:
+            last_plan=db.execute("""SELECT json_extract(data,'$.plan.activePlanAfter') FROM events
+                WHERE kind='step' AND json_extract(data,'$.before.sessionId')=?
+                AND json_type(data,'$.plan.activePlanAfter') IS NOT NULL
+                ORDER BY created DESC, rowid DESC LIMIT 1""",(session,)).fetchone()
             records=db.execute("SELECT id,created,data FROM events WHERE kind='step' AND json_extract(data,'$.before.sessionId')=? ORDER BY created DESC LIMIT 16",(session,)).fetchall()
         records=[(i,t,json.loads(d)) for i,t,d in reversed(records)]
         goal=self.current(session)
-        if not records: return dict(objective=goal,progress={'sampledSteps':0,'boundary':'No previous steps in this match'})
+        if not records: return dict(activePlan=last_plan[0] if last_plan else None,objective=goal,progress={'sampledSteps':0,'boundary':'No previous steps in this match'})
         first=records[0][2].get('before',{})
         commanded=set()
         for _,_,d in records:
@@ -70,7 +74,7 @@ class Objectives:
         for c in frontiers:
             if not samples or all(math.hypot(c['x']-p['x'],c['y']-p['y'])>=12 for p in samples): samples.append(c)
             if len(samples)>=12:break
-        return dict(objective=goal,progress=dict(sampledSteps=len(records),evidenceIds=[i for i,_,_ in records],
+        return dict(activePlan=last_plan[0] if last_plan else None,objective=goal,progress=dict(sampledSteps=len(records),evidenceIds=[i for i,_,_ in records],
             windowSeconds=round(records[-1][1]-records[0][1]),cashBefore=first.get('cash'),cashNow=view.get('cash'),
             movingUnits=sum(d>2 for d in travel.values()),loopingUnitIds=looping[:24],
             medianNetDisplacement=round(median(net.values()),1) if net else None,

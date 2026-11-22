@@ -4,6 +4,7 @@ import json
 import time
 import uuid
 from live_pilot_chat import generator
+from game_planning import PLAN_INSTRUCTION, context as plan_context, after_decision
 from game_context import compact, step_summary
 
 
@@ -48,8 +49,10 @@ class GameModel:
                         {'persona':self.persona.read_text(encoding='utf8'),'message':text,'gameContext':self.chat_context(context)}, purpose='chat')['text']
 
     def plan(self, view, intent, lessons, recent=None):
-        return self.ask('每次返回{"say":"简短判断","method":"...","params":{...},"lessonIds":[],"lessonTests":[],"expectedOutcome":"可观察的预期结果","objective":{"action":"continue"}}。lessonIds和expectedOutcome必须明确填写，未采用经验则lessonIds为空数组。'
-            'commentary是可选的独立字段。没人提问时，如果此刻自己有想说给观众听的话可以填，也可以省略；say只用于内部判断。开口时可选speechScope为moment（眼前操作过去就略过）或round（局势推进后仍适合说的感想）。每次必须返回objective。campaign.objective是你跨轮维护的目标，不是系统指定战略；没有active目标时用action=set并提供objective、success、reason、topics（economy/build/combat/defense/scout/movement中1至3个）。'
+        campaign_state=view.get('campaign') or {}
+        planning=plan_context(campaign_state.get('activePlan'),{'source':'view.campaign.progress'})
+        result=self.ask(PLAN_INSTRUCTION + '每次返回{"say":"简短判断","method":"...","params":{...},"lessonIds":[],"lessonTests":[],"expectedOutcome":"可观察的预期结果","objective":{"action":"continue"}}。lessonIds和expectedOutcome必须明确填写，未采用经验则lessonIds为空数组。'
+            '每次必须返回objective。campaign.objective是你跨轮维护的目标，不是系统指定战略；没有active目标时用action=set并提供objective、success、reason、topics（economy/build/combat/defense/scout/movement中1至3个）。'
             '维持目标用action=continue。换目标用replace并提供同样字段、reason及evidenceIds；确认完成用complete、reason和evidenceIds。引用campaign.progress.evidenceIds中的实际步骤；完成是你的判断，不等于系统证明。'
             'campaign.progress汇总多步位移、重复路线、失败、生产与新增敌情。按你自己设定的success检查目标是否推进；移动或无伤不等于获取新情报。没有进展时解释原因并自己调整，不能只换坐标重复声称侦察成功。'
             '不要把历史敌情当作当前威胁；frontierSamples来自实际迷雾边界，可供自主选路，不代表这些位置有敌人。recentFailures中越界和不可用单位是执行问题，按回执修正。'
@@ -101,7 +104,9 @@ class GameModel:
             'recentSteps含最近操作回执，已明确拒绝的操作应先纠正原因，不要反复提交相同失败计划。'
             'view是当前视口，不是全地图。需要用look切换观察位置或让单位侦察未知方向，不能把同一块空地反复当新目标。'
             '候选经验只是待验证假说，不能让待命或空观察取代对局目标。',
-            {'view':compact(view),'viewerCommand':intent,'lessons':lessons,'recentSteps':recent}, reasoning=False)
+            {'planning':planning,'view':compact(view),'viewerCommand':intent,'lessons':lessons,'recentSteps':recent}, reasoning=False)
+        result['activePlanAfter']=after_decision(planning['activePlan'],result)
+        return result
 
     def report(self, intent, plan, receipt, before, after):
         return self.ask('返回{"text":"给观众的简短回复"}。按回执和前后战况说明做了什么，'
