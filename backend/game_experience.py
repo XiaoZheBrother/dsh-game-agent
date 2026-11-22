@@ -25,6 +25,8 @@ class GameExperience:
 
     def learn_from_loss(self, game, lesson, source, evidence, available_tags, author):
         card=author(evidence)
+        if card.get('remember') is False:
+            return None
         for key in ('claim','when','expect'):
             if not isinstance(card.get(key),str) or not card[key].strip():
                 raise ValueError('Incomplete experience: '+key)
