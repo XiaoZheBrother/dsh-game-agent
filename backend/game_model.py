@@ -50,7 +50,7 @@ class GameModel:
 
     def plan(self, view, intent, lessons, recent=None):
         campaign_state=view.get('campaign') or {}
-        planning=plan_context(campaign_state.get('activePlan'),{'source':'view.campaign.progress'})
+        planning=plan_context(campaign_state.get('activePlan'),{'source':'view.campaign.progress'},(view.get('strategy') or {}).get('victory'))
         result=self.ask(PLAN_INSTRUCTION + '每次返回{"say":"简短判断","method":"...","params":{...},"lessonIds":[],"lessonTests":[],"expectedOutcome":"可观察的预期结果","objective":{"action":"continue"}}。lessonIds和expectedOutcome必须明确填写，未采用经验则lessonIds为空数组。'
             '每次必须返回objective。campaign.objective是你跨轮维护的目标，不是系统指定战略；没有active目标时用action=set并提供objective、success、reason、topics（economy/build/combat/defense/scout/movement中1至3个）。'
             '维持目标用action=continue。换目标用replace并提供同样字段、reason及evidenceIds；确认完成用complete、reason和evidenceIds。引用campaign.progress.evidenceIds中的实际步骤；完成是你的判断，不等于系统证明。'
