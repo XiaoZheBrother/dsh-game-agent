@@ -7,10 +7,19 @@ class GameCommentary:
         self.clock = clock
         self.pending = None
 
-    def offer(self, text, *, evidence=None):
+    @staticmethod
+    def valid(event, current):
+        # Scope is chosen alongside the line. A new round always invalidates it.
+        before = event.get('progress', {})
+        return before.get('round') == current.get('round') and (
+            event.get('scope') == 'round' or before.get('moment') == current.get('moment'))
+
+    def offer(self, text, *, evidence=None, progress=None, scope='moment'):
         if isinstance(text, str) and text.strip():
             self.pending = (self.clock(), {'text': text.strip()[:700],
-                            'kind': 'commentary', 'evidence': evidence})
+                            'kind': 'commentary', 'evidence': evidence,
+                            'scope': scope if scope == 'round' else 'moment',
+                            'progress': dict(progress or {})})
 
     def take(self, *, viewer_waiting=False):
         pending, self.pending = self.pending, None

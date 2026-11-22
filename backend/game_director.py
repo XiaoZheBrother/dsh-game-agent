@@ -147,6 +147,7 @@ class GameDirector:
         self.pending = []
         from game_commentary import GameCommentary
         self.commentary = GameCommentary()
+        self.commentary_step = None
         self.replies = []
         self.enabled = False
         self.mode = 'chat'
@@ -230,6 +231,12 @@ class GameDirector:
             self.replies.append(result)
             self.replies = self.replies[-40:]
 
+    def commentary_current(self, event):
+        with self.lock:
+            return (self.enabled and not self.pending and not self.reply_jobs.unfinished_tasks
+                    and event.get('epoch') == self.epoch and self.commentary.valid(
+                        event, {'round': self.session, 'moment': self.commentary_step}))
+
     def next_reply(self, consumer):
         uuid.UUID(consumer)
         with self.lock:
@@ -237,7 +244,11 @@ class GameDirector:
             if self.consumer != consumer and self.consumer_until > now: return None
             self.consumer, self.consumer_until = consumer, now + 120
             if not self.replies:
-                return self.commentary.take(viewer_waiting=bool(self.pending or self.reply_jobs.unfinished_tasks))
+                event = self.commentary.take(viewer_waiting=bool(self.pending or self.reply_jobs.unfinished_tasks))
+                if event:
+                    event["epoch"] = self.epoch
+                    if self.commentary_current(event): return event
+                return None
             first = self.replies.pop(0)
             selected = take_same_viewer(self.replies, first, lambda r:r['comment'].get('uid'),limit=3)
             if len(selected)==1: return first
@@ -494,6 +505,8 @@ class GameDirector:
                 modelSeconds=round(model_seconds,3), trigger=trigger, localSkill=bool(local_plan),
                 recalledLessonIds=[x['id'] for x in recalled],adoptedLessonIds=list(dict.fromkeys(adopted)),
                 expectedOutcome=plan.get('expectedOutcome'),lessonTests=tests))
+            with self.lock:
+                self.commentary_step = event_id
             if not local_plan and plan.get('objective') and not receipt.get('uncertain'):
                 self.objectives.accept(plan['objective'],before['campaign']['objective'],session,event_id)
             if receipt.get('uncertain'):
@@ -504,7 +517,9 @@ class GameDirector:
             elif not local_plan:
                 with self.lock:
                     if not self.pending and self.enabled:
-                        self.commentary.offer(plan.get('commentary'), evidence=event_id)
+                        self.commentary.offer(plan.get('commentary'), evidence=event_id,
+                                              progress={'round':session, 'moment':event_id},
+                                              scope=plan.get('speechScope'))
             self.steps_since_review += 1
             if self.steps_since_review >= 12 and not self.pending:
                 self.status = '整理刚才的经验'
