@@ -91,3 +91,7 @@ dsh plugin --profile web add '<生成的 tgz 绝对路径>'
 配套 dsh-live-studio 0.2.0-alpha.3 可直接加载本地模型：配置 `model` 模型目录与 `cubismCore` SDK 文件路径，游戏画面即可嵌入内置舞台，无需另外启动鲸语。两项未填写时仍使用原有 `jingyuUrl` 配置。模型和 Core 不随包分发。本次只接通配置与共享渲染入口，未重启或验证真实游戏对局。
 
 0.1.0-alpha.4 修复真实 DSH 宿主的 webServer 依赖声明，保持游戏默认停用。
+
+### 游戏反馈与练习
+
+游戏讲解可由角色主动开口，语音就绪时会再检查对局进度。角色可以延续或修订跨步计划。自定义游戏适配器可以从 backend 导入 action_receipt、action_outcome、ReceiptArchive（receipt_archive 模块）、game_practice 等工具，记录实际动作、按关卡核对原件，并用适配器自己的快照还原练习。运行 `python examples/feedback.py` 可查看一次抓错目标和一次未执行的回执。游戏引擎、时钟、执行器和快照由适配器提供。
