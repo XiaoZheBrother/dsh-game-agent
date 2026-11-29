@@ -24,6 +24,17 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual([e["value"] for e in session.events if e["type"] == "floor"],
                          ["listen", "speak", "listen"])
 
+    def test_freeform_wait_does_not_suppress_the_response_it_was_waiting_for(self):
+        session = GameReaction(lambda _: {"wait_for":"when someone notices the photo"})
+        session.step({"line":"A photo falls out."}, [], None, self.fail)
+        prompts = []
+        resumed = GameReaction(lambda prompt: prompts.append(prompt) or {"say":"Yours?"}, session.events)
+        heard = []
+        resumed.step({"speaker":"clerk","line":"My photo!"}, [], None, heard.append)
+        self.assertEqual(heard, ["Yours?"])
+        self.assertEqual(json.loads(prompts[0].splitlines()[-1])["wait_intent"],
+                         "when someone notices the photo")
+
     def test_wait_for_other_then_decide_after_observing(self):
         prompts = []
         responses = iter([

@@ -69,6 +69,7 @@ class GameReaction:
         self.viewpoint = viewpoint
         self.audience_channels = tuple(audience_channels)
         self.wait_for = None
+        self.wait_intent = None
         for event in history:
             self.restore(event)
 
@@ -81,6 +82,7 @@ class GameReaction:
             event["channel"] = "private"
         elif event["type"] == "floor":
             self.wait_for = event.get("wait_for")
+            self.wait_intent = event.get("wait_intent")
         elif event["type"] == "game_screen":
             self._label_screen(event["data"])
         self.events.append(event)
@@ -176,6 +178,7 @@ class GameReaction:
         return dict(viewpoint=self.viewpoint, audience_channels=self.audience_channels,
                     decision_input={"format": "text_event_records", "attached_media": []},
                     history=timeline, wait_for=self.wait_for,
+                    **({"wait_intent":self.wait_intent} if self.wait_intent else {}),
                     current_screen_position=current, last_acknowledged_screen_position=seen,
                     **({"after_play_notes": deferred} if deferred else {}),
                     comparison={"last_audience_position": last,
@@ -222,7 +225,19 @@ class GameReaction:
         if floor not in ("speak", "listen"):
             raise ValueError("invalid floor decision")
         self.wait_for = (wait_for.strip() or None) if isinstance(wait_for, str) else None
-        self.events.append({"type": "floor", "value": floor, "wait_for": self.wait_for})
+        self.wait_intent = decision.get("wait_intent") or None
+        if self.wait_for and "floor" not in decision:
+            # The optional-action interface also accepts a player's own wording.
+            # Only identifiers observed in the game can be exact event subscriptions.
+            selectors = {"other", "player", "narrator", "interface", "dialogue", "choice", "ending"}
+            for event in self.events:
+                if event["type"] == "game_screen":
+                    selectors.update(event["data"].get(k) for k in ("speaker", "speaker_role", "event_kind"))
+            if self.wait_for not in selectors:
+                self.wait_intent = self.wait_intent or self.wait_for
+                self.wait_for = None
+        self.events.append({"type": "floor", "value": floor, "wait_for": self.wait_for,
+                            **({"wait_intent":self.wait_intent} if self.wait_intent else {})})
         if floor == "speak":
             text = decision.get("say", decision.get("player_speech"))
             if text is None and isinstance(decision.get('speech'), dict):
@@ -342,7 +357,7 @@ class GameReaction:
         """execute returns the newly observed result. Actions remain available while waiting; endings always reopen the floor."""
         self.observe(frame)
         task = ("现在轮到你玩。眼前这一页在 current_screen_position。继续看即可返回 {}。"
-                "如果这时你说了什么，say 填你的原话；wait_for 可以填你想等的人或事件。"
+                "如果这时你说了什么，say 填你的原话；wait_for 可填明确的说话人或事件标识；自己想等的事情可用 wait_intent 描述，下页由你判断是否发生。"
                 "可选的私人记录：expectation 是自己的盼头，guess 是猜测，save_for_after_play 是留给以后的便签。"
                 "需要逐字引剧情台词时用 [[画面id|原文]]，具体剧情断言可列入 plot_claims 核对。")
         if options:
