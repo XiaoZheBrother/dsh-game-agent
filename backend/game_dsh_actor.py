@@ -6,6 +6,10 @@ import subprocess
 import tempfile
 
 
+class EmptyGameReply(ValueError):
+    pass
+
+
 class DshGameActor:
     def __init__(self, node, cli, patch, environment, *, timeout=240):
         self.command = [str(node), str(Path(__file__).with_name("dsh-game-input.mjs")),
@@ -48,13 +52,18 @@ class DshGameActor:
                 continue
             if isinstance(event, dict) and event.get("type") == "final" and event.get("text"):
                 return event["text"]
-        raise ValueError("DSH returned no final text")
+        raise EmptyGameReply("DSH returned no final text")
 
     def ask_object(self, prompt):
         """Return one decision. A malformed reply has no game or speech effect."""
         request = prompt
         for attempt in range(2):
-            raw = self.ask(request).strip()
+            try:
+                raw = self.ask(request).strip()
+            except EmptyGameReply:
+                if attempt == 0:
+                    continue
+                raise
             if raw.startswith("```") and raw.endswith("```") and "\n" in raw:
                 raw = raw.split("\n", 1)[1][:-3].strip()
             try:

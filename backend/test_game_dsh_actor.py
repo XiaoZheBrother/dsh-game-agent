@@ -7,10 +7,20 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from game_dsh_actor import DshGameActor
+from game_dsh_actor import DshGameActor, EmptyGameReply
 
 
 class TransportTests(unittest.TestCase):
+    def test_empty_response_retries_same_unexecuted_decision_once(self):
+        actor = DshGameActor("node", "cli", "patch", {})
+        with patch.object(actor, "ask", side_effect=[EmptyGameReply(), "{}"]) as ask:
+            self.assertEqual(actor.ask_object("Current turn"), {})
+            self.assertEqual(ask.call_args_list[0], ask.call_args_list[1])
+        with patch.object(actor, "ask", side_effect=EmptyGameReply()) as ask:
+            with self.assertRaises(EmptyGameReply):
+                actor.ask_object("Current turn")
+            self.assertEqual(ask.call_count, 2)
+
     def test_opening_expression_notes_belong_to_the_player(self):
         actor = DshGameActor("node", "cli", "patch", {})
         with tempfile.TemporaryDirectory() as folder:
