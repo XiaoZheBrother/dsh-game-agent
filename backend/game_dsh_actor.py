@@ -26,3 +26,21 @@ class DshGameActor:
             if isinstance(event, dict) and event.get("type") == "final" and event.get("text"):
                 return event["text"]
         raise ValueError("DSH returned no final text")
+
+    def ask_object(self, prompt):
+        """Return one decision. A malformed reply has no game or speech effect."""
+        request = prompt
+        for attempt in range(2):
+            raw = self.ask(request).strip()
+            if raw.startswith("```") and raw.endswith("```") and "\n" in raw:
+                raw = raw.split("\n", 1)[1][:-3].strip()
+            try:
+                decision = json.loads(raw)
+            except ValueError:
+                decision = None
+            if isinstance(decision, dict):
+                return decision
+            if attempt == 0:
+                request = (prompt + "\n刚才的返回未被执行，也未对观众播出。请按本步骤所需字段仅返回一个 JSON 对象。"
+                           "\n上次返回：" + json.dumps(raw, ensure_ascii=False))
+        raise ValueError("DSH returned no structured game decision after retry")
