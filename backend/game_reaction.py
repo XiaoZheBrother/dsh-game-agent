@@ -64,6 +64,7 @@ def selected_button(decision):
 class GameReaction:
     def __init__(self, infer, history=(), *, viewpoint=None, audience_channels=()):
         self.infer = infer
+        self._reviewing = False
         self.events = []
         self.viewpoint = viewpoint
         self.audience_channels = tuple(audience_channels)
@@ -171,7 +172,7 @@ class GameReaction:
         scene = self.scene_context()
         frame = timeline[current]["data"] if current is not None else {}
         at_end = bool(frame.get("end") or frame.get("event_kind") == "ending")
-        deferred = [e for e in self.events if e["type"] == "after_play_note"] if at_end else []
+        deferred = [e for e in self.events if e["type"] == "after_play_note"] if at_end and self._reviewing else []
         return dict(viewpoint=self.viewpoint, audience_channels=self.audience_channels,
                     decision_input={"format": "text_event_records", "attached_media": []},
                     history=timeline, wait_for=self.wait_for,
@@ -324,11 +325,24 @@ class GameReaction:
                             "wait_for": self.wait_for})
         return True
 
+    def reflect(self, on_speech):
+        """Open a separate retrospective only when the caller requests one."""
+        frame = next((e["data"] for e in reversed(self.events) if e["type"] == "game_screen"), {})
+        if not (frame.get("end") or frame.get("event_kind") == "ending"):
+            raise ValueError("retrospective requires an observed ending")
+        self._reviewing = True
+        try:
+            decision = self._ask("现在单独回顾刚玩过的这局。你想说什么由你定。"
+                                 "返回 floor 和可选的 say；引用便签用 [[note:来源画面编号|原文片段]]。")
+            self._deliver(decision, on_speech)
+        finally:
+            self._reviewing = False
+
     def step(self, frame, options, execute, on_speech):
         """execute returns the newly observed result. Actions remain available while waiting; endings always reopen the floor."""
         self.observe(frame)
         roles = "floor 只决定此刻说或听。另行决定下次何时再考虑发言：wait_for 可以填某个 speaker_role、speaker 或 event_kind 的原值，也可留空表示下一画面再定。两种 floor 都可自由搭配。"
-        task = ("此刻可以继续听看（floor=listen），也可以对观众说话（floor=speak）。已经想好要说什么就填 say，按原话说；想先斟酌再决定才填 speech_draft。两个字段只选一个。想留到这次游玩结束再考虑的感想，可以写入私人的 save_for_after_play，也可以留空。到结局会看到自己留的便签，提不提随你。说到「我当时写过」时，用 [[note:来源画面编号|便签原文片段]] 引用当时的话。你现在新想到的可以直接说。"
+        task = ("此刻可以继续听看（floor=listen），也可以对观众说话（floor=speak）。已经想好要说什么就填 say，按原话说；想先斟酌再决定才填 speech_draft。两个字段只选一个。想留到这次游玩结束再考虑的感想，可以写入私人的 save_for_after_play，也可以留空。便签保存供另行回顾。"
                 "scene_context 分列前一段的主观想法或口播、已经执行的操作、当前场景的观察。旧场景的姿态或打算是否延续，以当前证据为准。current_screen_position 指向眼前这一页，last_acknowledged_screen_position 是上次决定或继续等待时已经看过的页。comparison 保留上次出声以来的经历供回想。你现在怎么玩、想不想说，都由你决定。"
                 "从所扮演角色的位置出发，此刻自己盼什么、怕什么或直觉如何，有就可记在 expectation，也可留空。猜错也可以，之后再随经历改变。想说出口还是留在心里由你决定，期待和猜测本身无须查证。若草稿把某个具体细节说成了剧情事实，把相应断言列入 plot_claims 以回查原文；没有则留空。"
                 "心里还在琢磨的部分可以记在 guess，留在心里即可。仅在想让观众听见逐字引语时，在口播对应位置写 [[画面id|原文片段]]。仅作依据的原文放在独立 evidence 字段，那里不会被念出。" + roles + "若产生猜想可填 guess；"
@@ -363,4 +377,10 @@ class GameReaction:
                 return
         if self._waiting(frame):
             return
-        self._deliver(self._ask(task), on_speech)
+        if frame.get("end") or frame.get("event_kind") == "ending":
+            task = "现在游戏已到结局，可以直接结束。返回 JSON；如果此刻有话说，可附上 say。"
+            decision = self._ask(task)
+            decision.setdefault("floor", "speak" if decision.get("say") else "listen")
+            self._deliver(decision, on_speech)
+        else:
+            self._deliver(self._ask(task), on_speech)

@@ -190,11 +190,12 @@ class ReactionTests(unittest.TestCase):
         for ref, expected in [("note:0|try again", ["try again"]), ("note:3|try again", []),
                               ("note:0|I wanted to win", []), ("0|try again", [])]:
             answers = iter([{"floor":"listen","save_for_after_play":"try again"},
-                            {"floor":"speak","say":"[[" + ref + "]]"}, {"say":""}])
+                            {"floor":"listen"}, {"floor":"speak","say":"[[" + ref + "]]"}, {"say":""}])
             session = GameReaction(lambda _: next(answers))
             spoken = []
             session.step({"line":"hello"}, [], None, spoken.append)
             session.step({"end":"finished"}, [], None, spoken.append)
+            session.reflect(spoken.append)
             self.assertEqual(spoken, expected)
 
     def test_optional_ending_note_survives_restore_and_never_auto_speaks(self):
@@ -203,7 +204,12 @@ class ReactionTests(unittest.TestCase):
         self.assertNotIn("A hunch about doors.", json.dumps(g.decision_context()))
         g = GameReaction(lambda _: {"floor":"listen"}, g.events)
         g.step({"end":"Home"}, [], None, self.fail)
-        note, = g.decision_context()["after_play_notes"]
+        self.assertNotIn("after_play_notes", g.decision_context())
+        prompts = []
+        g.infer = lambda prompt: prompts.append(prompt) or {"floor":"listen"}
+        g.reflect(self.fail)
+        note, = json.loads(prompts[0].splitlines()[-1])["after_play_notes"]
+        self.assertNotIn("after_play_notes", g.decision_context())
         self.assertEqual((note["text"], note["source"], note["channel"]), ("A hunch about doors.", 0, "private"))
 
     def test_current_observation_has_one_copy_and_undelivered_text_stays_in_audit(self):
