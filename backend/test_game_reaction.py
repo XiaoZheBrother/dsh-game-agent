@@ -4,6 +4,16 @@ from game_reaction import ChoiceResult, GameReaction
 
 
 class ReactionTests(unittest.TestCase):
+    def test_empty_speech_can_be_confirmed_without_speaking_private_text(self):
+        for confirmed in ("", "我想再听听。"):
+            replies = iter([{"floor":"speak", "say":"", "audience":"未经确认的旧文字"},
+                            {"say":confirmed}])
+            session = GameReaction(lambda _: next(replies))
+            heard = []
+            session.step({"line":"真的？"}, [], None, heard.append)
+            self.assertEqual(heard, [confirmed] if confirmed else [])
+            self.assertEqual(session.events[-1]["type"], "player_speech" if confirmed else "speech_confirmation")
+
     def test_wait_for_other_then_decide_after_observing(self):
         prompts = []
         responses = iter([

@@ -232,6 +232,16 @@ class GameReaction:
                 text = decision.get("speech_draft")
             if not isinstance(text, str):
                 raise ValueError("speech must be text")
+            if not text.strip() and isinstance(decision.get("audience"), str) and decision["audience"].strip():
+                response = self._ask("刚才选择开口，但没有提交可播放的逐字原话。"
+                                     "若想说，请填 say；若决定听下去，留空即可。",
+                                     previous_decision=decision)
+                text = response.get("say")
+                self.events.append({"type": "speech_confirmation", "channel": "private",
+                                    "confirmed": isinstance(text, str) and bool(text.strip())})
+                if not isinstance(text, str) or not text.strip():
+                    return
+                decision = response
             claims = decision.get("plot_claims")
             if decision.get("say") is None and isinstance(decision.get("speech_draft"), str):
                 draft = decision["speech_draft"]
