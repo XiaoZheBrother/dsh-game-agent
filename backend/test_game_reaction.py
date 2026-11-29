@@ -6,7 +6,7 @@ class ReactionTests(unittest.TestCase):
     def test_wait_for_other_then_decide_after_observing(self):
         prompts = []
         responses = iter([
-            {"action":"open", "floor":"listen", "wait_for":"other", "guess":"someone is hiding"},
+            {"action":"open", "floor":{"value":"listen","wait_for":"other"}, "guess":"someone is hiding"},
             {"floor":"speak","intent":"surprise"},
             {"say":"It's empty."},
             {"floor":"listen","evidence":{"id":1,"quote":"someone is hiding"}},

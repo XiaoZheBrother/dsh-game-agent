@@ -34,9 +34,13 @@ class GameReaction:
     def _deliver(self, decision, on_speech):
         self._remember(decision)
         floor = decision.get("floor", "listen")
+        wait_for = decision.get("wait_for")
+        if isinstance(floor, dict):
+            wait_for = floor.get("wait_for", wait_for)
+            floor = floor.get("value")
         if floor not in ("speak", "listen"):
             raise ValueError("invalid floor decision")
-        self.wait_for = decision.get("wait_for") if floor == "listen" else None
+        self.wait_for = wait_for if floor == "listen" and isinstance(wait_for, str) else None
         self.events.append({"type": "floor", "value": floor, "wait_for": self.wait_for})
         if floor == "speak":
             result = self._ask("把你自己刚决定要说的意思说给观众听，返回 say。按资料的来源区分已知与猜想。"
