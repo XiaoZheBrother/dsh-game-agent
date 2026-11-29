@@ -54,11 +54,19 @@ def apply_fact_edits(text, review):
     return text
 
 
+def selected_button(decision):
+    action = decision.get("action")
+    if action is None and decision.get("type") == "action":
+        action = decision.get("value")
+    return action.get("value") if isinstance(action, dict) else action
+
+
 class GameReaction:
-    def __init__(self, infer, history=(), *, viewpoint=None):
+    def __init__(self, infer, history=(), *, viewpoint=None, audience_channels=()):
         self.infer = infer
         self.events = []
         self.viewpoint = viewpoint
+        self.audience_channels = tuple(audience_channels)
         self.wait_for = None
         for event in history:
             self.restore(event)
@@ -151,7 +159,7 @@ class GameReaction:
         recent = self.speech_context()
         last = next((i for i in reversed(range(len(timeline))) if timeline[i]["type"] == "player_speech"), None)
         scene = self.scene_context()
-        return dict(viewpoint=self.viewpoint, history=timeline, wait_for=self.wait_for,
+        return dict(viewpoint=self.viewpoint, audience_channels=self.audience_channels, history=timeline, wait_for=self.wait_for,
                     comparison={"last_audience_position": last,
                                 "new_game_positions": [positions[id(e)] for e in recent["new_game_events"]]},
                     scene_context={k: [positions[id(e)] for e in value] if isinstance(value, list) else value
@@ -162,7 +170,7 @@ class GameReaction:
             "你在玩游戏。game_screen 是已显示的游戏内容；speaker_role 区分玩家角色、其他角色和旁白。"
             "viewpoint 是你正在扮演的角色；player 的台词是你在剧情内的台词。scene_dialogue 说给同场的 addressees，audience 只说给观众，private 只在心里。旁白、按钮和不明听众的信息单列。"
             "thought 是你的猜想，重复说过不会让它成为剧情事实。action 记录实际提交的操作。"
-            "comparison 和 scene_context 中的位置指向 history 的零起始下标，逐字引用仍用画面自身的 id。人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
+            "audience_channels 由录制端注明观众能看到或听到什么。comparison 和 scene_context 中的位置指向 history 的零起始下标，逐字引用仍用画面自身的 id。人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
             json.dumps(dict(self.decision_context(), **payload), ensure_ascii=False)
         )
 
@@ -292,14 +300,12 @@ class GameReaction:
             request = "本次只提交 action（按钮原文），发言等待仍在生效。" if waiting else (
                 "选出要提交的 action（按钮原文）。操作和是否发言分别决定。" + task)
             decision = self._ask(request, available=list(options))
-            action = decision.get("action")
-            if isinstance(action, dict):
-                action = action.get('value')
+            action = selected_button(decision)
             if action not in options:
                 self.restore({"type": "unsubmitted_choice", "source": origin, "proposed": action})
                 retry = self._ask("刚才的选择未匹配任何可用按钮，游戏仍停在原处。"
                                   "请自行选择，返回 action 为当前按钮的完整原文。", available=list(options))
-                action = retry.get("action")
+                action = selected_button(retry)
                 if action not in options:
                     raise ValueError("action is not available after reselection")
                 # A correction changes only the selection. Reconsider speech on the resulting screen.

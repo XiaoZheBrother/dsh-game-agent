@@ -222,6 +222,17 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(speech, [])
         self.assertEqual([e["proposed"] for e in g.events if e["type"]=="unsubmitted_choice"], ["wrong"])
 
+    def test_action_receipt_shape_executes_matching_button_once(self):
+        moves = []
+        g = GameReaction(lambda _: {"type":"action","value":"Enter"},
+                         audience_channels=("游戏画面","游戏原声"))
+        def enter(value):
+            moves.append(value)
+            return {"options":["Continue"]}
+        g.step({"line":"A door"}, ["Enter"], enter, self.fail)
+        self.assertEqual(moves, ["Enter"])
+        self.assertEqual(g.decision_context()["audience_channels"], ("游戏画面","游戏原声"))
+
     def test_bad_quote_can_be_rephrased_without_reselecting_action(self):
         answers = iter([{"floor":"speak","action":"Go","say":"[[0|「Hello」]]"},
                         {"say":"They greeted me."}])
