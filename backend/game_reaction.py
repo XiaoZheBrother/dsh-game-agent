@@ -26,6 +26,9 @@ class ChoiceResult:
         return event
 
 
+SPOKEN_QUOTE = re.compile(r"\[\[(\d+)\|([^\]\n]+)\]\]")
+
+
 class GameReaction:
     def __init__(self, infer, history=(), *, viewpoint=None):
         self.infer = infer
@@ -141,10 +144,12 @@ class GameReaction:
             claims = decision.get("plot_claims")
             if isinstance(decision.get("speech_draft"), str):
                 draft = decision["speech_draft"]
-                edit = self._ask("这是你刚拟的口播。自己听一遍这句话的意思，决定到哪里已经说够。"
+                audible = SPOKEN_QUOTE.sub(lambda match: match[2], draft)
+                references = [{"source": int(m[1]), "literal": m[2]} for m in SPOKEN_QUOTE.finditer(draft)]
+                edit = self._ask("draft 是观众会实际听见的连续原话，引用处已展开；references 仅供核对。自己决定怎样说、说到哪里。"
                                  "草稿提到当下人物正在做的事时，对照当前画面；过去观察到的动作、自己选过的操作和当时的打算各有来源。"
                                  "不确定是否还在延续时，由你决定怎样表达。可原样保留、自己定稿，或不开口。返回 {\"keep\":true} 或 {\"say\":\"...\"}；"
-                                 "若修改，plot_claims 只列定稿中需核实的具体剧情断言。", draft=draft)
+                                 "若修改，plot_claims 只列定稿中需核实的具体剧情断言。", draft=audible, references=references)
                 text = draft if edit.get("keep") is True else edit.get("say", "")
                 if edit.get("keep") is not True:
                     claims = edit.get("plot_claims", claims) if text else []
@@ -173,7 +178,7 @@ class GameReaction:
                             and event.get("id") == source and literal in event["line"]):
                         return literal
                 raise ValueError("speech quotation missing from cited screen")
-            pattern = r"\[\[(\d+)\|([^\]\n]+)\]\]"
+            pattern = SPOKEN_QUOTE
             try:
                 text = re.sub(pattern, quote, text)
             except ValueError:
@@ -209,7 +214,7 @@ class GameReaction:
         task = ("先决定此刻是继续听看（floor=listen）还是现在就开口（floor=speak，speech_draft 填自己拟的观众口播，定稿时可以保留全部）。"
                 "scene_context 分列前一段的主观想法或口播、已经执行的操作、当前场景的观察。旧场景的姿态或打算是否延续，以当前证据为准。先看 comparison：对照新增的游戏内容和你刚说给观众的原话，自行决定有没有新的反应。"
                 "从所扮演角色的位置出发，此刻自己盼什么、怕什么或直觉如何，有就可记在 expectation，也可留空。猜错也可以，之后再随经历改变。想说出口还是留在心里由你决定，期待和猜测本身无须查证。若草稿把某个具体细节说成了剧情事实，把相应断言列入 plot_claims 以回查原文；没有则留空。"
-                "心里还在琢磨的部分可以记在 guess，留在心里即可。直接引用游戏角色原话时用 [[画面id|原文片段]]。" + roles + "若产生猜想可填 guess；"
+                "心里还在琢磨的部分可以记在 guess，留在心里即可。仅在想让观众听见逐字引语时，在口播对应位置写 [[画面id|原文片段]]。仅作依据的原文放在独立 evidence 字段，那里不会被念出。" + roles + "若产生猜想可填 guess；"
                 "引用画面可填 evidence={id,quote}。均可留空。")
         if options:
             origin = self.events[-1]["id"]

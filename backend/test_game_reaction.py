@@ -1,3 +1,4 @@
+import json
 import unittest
 from game_reaction import ChoiceResult, GameReaction
 
@@ -214,6 +215,20 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(panel["prior_subjective"][-1]["text"], "Call a boat")
         self.assertEqual([e["data"]["line"] for e in panel["current_observations"]], ["You arrive."])
         self.assertEqual(spoken, ["We arrived."])
+
+    def test_editor_reads_the_playable_line_with_evidence_separate(self):
+        seen, spoken = [], []
+        def infer(prompt):
+            seen.append(json.loads(prompt.rsplit("\n", 1)[1]))
+            if len(seen) == 1:
+                return {"floor":"speak", "speech_draft":"Which door? [[0|Which door?]]",
+                        "evidence":{"id":0,"quote":"Which door?"}}
+            return {"say":"The red one."}
+        g = GameReaction(infer)
+        g.step({"speaker":"guide","line":"Which door?"}, [], None, spoken.append)
+        self.assertEqual(seen[1]["draft"], "Which door? Which door?")
+        self.assertEqual(seen[1]["references"], [{"source":0,"literal":"Which door?"}])
+        self.assertEqual(spoken, ["The red one."])
 
     def test_draft_can_be_kept_or_left_unsaid(self):
         for edit, expected in [({"keep":True}, ["One more thing."]), ({"say":""}, [])]:
