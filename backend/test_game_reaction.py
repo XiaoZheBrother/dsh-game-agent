@@ -216,6 +216,25 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(history[ctx["last_acknowledged_screen_position"]]["data"]["line"], "I accept")
         self.assertIsNone(ctx["comparison"]["last_audience_position"])
 
+    def test_live_player_can_read_an_older_line_without_performing_a_draft_action(self):
+        history = [{"type":"player_speech","text":"Earlier remark."},
+                   {"type":"player_speech","text":"I just said this."}]
+        answers = iter([{"read_speech":[0, 0, -1, True], "say":"premature"},
+                        {"say":"Ready."}])
+        inputs = []
+        def infer(prompt):
+            inputs.append(json.loads(prompt.splitlines()[-1]))
+            return next(answers)
+        g = GameReaction(infer, history)
+        spoken = []
+        g.step({"line":"Did you say that?"}, [], None, spoken.append)
+        self.assertEqual(inputs[0]["history"][0]["archived_at"], 0)
+        self.assertNotIn("text", inputs[0]["history"][0])
+        self.assertEqual(inputs[0]["history"][1]["text"], history[1]["text"])
+        self.assertEqual(inputs[1]["history"][0]["text"], history[0]["text"])
+        self.assertEqual(spoken, ["Ready."])
+        self.assertEqual(g.events[0]["text"], history[0]["text"])
+
     def test_repeat_remains_the_players_choice_on_the_new_screen(self):
         for explicit in (False, True):
             prompts = []

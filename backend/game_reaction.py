@@ -204,13 +204,34 @@ class GameReaction:
                                    for k, value in scene.items()}, history=timeline)
 
     def _ask(self, task, **payload):
-        return self.infer(
+        context = dict(self.decision_context(), **payload)
+        archived = {}
+        last = context["comparison"]["last_audience_position"]
+        if last is not None and not self._reviewing:
+            for position, event in enumerate(context["history"][:last]):
+                if event["type"] == "player_speech":
+                    archived[position] = event
+                    context["history"][position] = dict(type="player_speech", channel="audience",
+                                                        archived_at=position)
+        instructions = (
             "你在玩游戏。game_screen 是已显示的游戏内容；speaker_role 区分玩家角色、其他角色和旁白。"
             "标有 currently_visible 的记录是屏幕此刻显示的这一页。viewpoint 是你正在扮演的角色；player 的台词是你在剧情内的台词。scene_dialogue 说给同场的 addressees，audience 只说给观众，private 只在心里。旁白、按钮和不明听众的信息单列。"
             "thought 是你的猜想，重复说过不会让它成为剧情事实。action 记录实际提交的操作。"
-            "audience_channels 表示观众端的播放内容。decision_input 是这次决定实际收到的输入；人物语气、音量或动作有无依据，看已送到的记录写了什么。comparison 和 scene_context 中的位置指向 history 的零起始下标，逐字引用仍用画面自身的 id。人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
-            json.dumps(dict(self.decision_context(), **payload), ensure_ascii=False)
+            "audience_channels 表示观众端的播放内容。decision_input 是这次决定实际收到的输入；人物语气、音量或动作有无依据，看已送到的记录写了什么。comparison 和 scene_context 中的位置指向 history 的零起始下标，逐字引用仍用画面自身的 id。人物说法只证明人物这么说过。仅返回 JSON。\n"
         )
+        def ask(extra=""):
+            return self.infer(instructions + task + extra + "\n" + json.dumps(context, ensure_ascii=False))
+        answer = ask(" 需要重读自己的旧发言时，可先返回 read_speech 数组，填写 archived_at 位置。" if archived else "")
+        requested = answer.get("read_speech")
+        if archived and isinstance(requested, list):
+            opened = []
+            for position in requested:
+                if type(position) is int and position in archived and position not in opened:
+                    context["history"][position] = archived[position]
+                    opened.append(position)
+            self.events.append({"type":"speech_read","positions":opened})
+            answer = ask(" 已按有效位置展开原话。现在完成本次决定。")
+        return answer
 
     def _remember(self, answer):
         evidence = answer.get("evidence")
