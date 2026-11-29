@@ -62,12 +62,13 @@ def selected_button(decision):
 
 
 class GameReaction:
-    def __init__(self, infer, history=(), *, viewpoint=None, audience_channels=()):
+    def __init__(self, infer, history=(), *, viewpoint=None, audience_channels=(), expression_notes=()):
         self.infer = infer
         self._reviewing = False
         self.events = []
         self.viewpoint = viewpoint
         self.audience_channels = tuple(audience_channels)
+        self.expression_notes = tuple(expression_notes)
         self.wait_for = None
         self.wait_intent = None
         for event in history:
@@ -193,6 +194,7 @@ class GameReaction:
         return dict(viewpoint=self.viewpoint, audience_channels=self.audience_channels,
                     decision_input={"format": "text_event_records", "attached_media": []},
                     wait_for=self.wait_for,
+                    **({"own_past_expression_notes": self.expression_notes} if self.expression_notes else {}),
                     **({"wait_intent":self.wait_intent} if self.wait_intent else {}),
                     current_screen_position=current, last_acknowledged_screen_position=seen,
                     **({"after_play_notes": deferred} if deferred else {}),

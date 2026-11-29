@@ -1,6 +1,7 @@
 """DSH headless text inference for games, including long sessions on Windows."""
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 
@@ -12,6 +13,28 @@ class DshGameActor:
                         str(Path(patch).resolve()), "--json"]
         self.environment = environment
         self.timeout = timeout
+
+    def game_session(self, persona, history=(), *, memory_store=None, character=None, **options):
+        """Read the character's own expression notes once when opening a play session."""
+        from game_reaction import GameReaction
+        notes = []
+        if memory_store and character and Path(memory_store).is_file():
+            uri = Path(memory_store).resolve().as_uri() + "?mode=ro"
+            db = sqlite3.connect(uri, uri=True)
+            try:
+                rows = db.execute("""
+                    SELECT id, source, json_extract(body, '$.takeaway') FROM experiences
+                    WHERE kind = 'expression_learning' AND json_valid(body)
+                      AND json_extract(body, '$.author') = ?
+                      AND json_type(body, '$.takeaway') = 'text'
+                      AND length(trim(json_extract(body, '$.takeaway'))) BETWEEN 1 AND 580
+                    ORDER BY rowid DESC LIMIT 3
+                """, (character,))
+                notes = [dict(id=i, source=s, text=t) for i, s, t in rows]
+            finally:
+                db.close()
+        return GameReaction(lambda prompt: self.ask_object(persona + "\n" + prompt),
+                            history, expression_notes=notes, **options)
 
     def ask(self, prompt):
         with tempfile.TemporaryDirectory() as cwd:
