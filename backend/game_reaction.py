@@ -1,4 +1,4 @@
-"""Game-independent observation/action/commentary loop. Adapters supply visible states."""
+"""Ground commentary in visible game events. The adapter labels each speaker's role."""
 from copy import deepcopy
 import json
 
@@ -7,57 +7,68 @@ class GameReaction:
     def __init__(self, infer, history=()):
         self.infer = infer
         self.events = deepcopy(list(history))
+        self.wait_for = None
 
     def observe(self, frame):
         self.events.append({"type": "game_screen", "id": len(self.events), "data": deepcopy(frame)})
 
-    def decide(self, options=()):
-        """Return an action immediately, or let the player speak/listen on this screen."""
-        task = ("当前需要游戏操作。决定点哪个按钮；执行后会看到真正的新画面，"
-                "届时可以重新决定要不要说话。返回 action（选项原文）；若你现在就想说，可同时返回 floor=speak 和 say，否则先听。"
-                if options else
-                "可以 listen（继续看），也可以 speak（现在开口）。两种决定都有效。"
-                "返回 floor；仅在 speak 时填写 say，内容由你自己决定。")
-        prompt = ("你在玩游戏。game_screen 是已经显示的内容，其中人物的说法只代表其说法；"
-                  "player_speech 是你对观众说过的，thought 是你自己的推想，二者都不能充当剧情证据。"
-                  "action 仅表示实际提交的操作，之后的画面才显示后果。你可以保留疑问，"
-                  "也可以随新画面改变看法。若想记一条自己的推测，写在 guess。"
-                  "若想记一条画面依据，evidence 填 {id,quote}，准确摘录已经观察到的内容。"
-                  "不要求每步记笔记。\n"+task+" 仅返回 JSON。\n"+
-                  json.dumps({"history":self.events,"available":list(options)},ensure_ascii=False))
-        answer = self.infer(prompt)
-        if options and answer.get("action") not in options:
-            raise ValueError("action is not available")
-        if not options and (answer.get("floor") not in ("listen","speak") or
-                            answer["floor"]=="speak" and not str(answer.get("say") or "").strip()):
-            raise ValueError("invalid commentary decision")
+    def _ask(self, task, **payload):
+        return self.infer(
+            "你在玩游戏。game_screen 是已显示的游戏内容；speaker_role 区分玩家角色、其他角色和旁白。"
+            "游戏里的角色能听见游戏内的台词；player_speech 是你对观众说过的话。"
+            "thought 是你的猜想，重复说过不会让它成为剧情事实。action 记录实际提交的操作。"
+            "人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
+            json.dumps(dict(history=self.events, **payload), ensure_ascii=False)
+        )
+
+    def _remember(self, answer):
         evidence = answer.get("evidence")
-        if isinstance(evidence,dict) and isinstance(evidence.get("quote"),str) and evidence["quote"]:
-            ref = next((e for e in self.events if e["type"]=="game_screen" and e["id"]==evidence.get("id")),None)
-            if ref and any(isinstance(v,str) and evidence["quote"] in v for v in ref["data"].values()):
-                self.events.append({"type":"source_quote","source":ref["id"],"quote":evidence["quote"]})
+        if isinstance(evidence, dict) and isinstance(evidence.get("quote"), str) and evidence["quote"]:
+            ref = next((e for e in self.events if e["type"] == "game_screen"
+                        and e["id"] == evidence.get("id")), None)
+            if ref and any(isinstance(v, str) and evidence["quote"] in v for v in ref["data"].values()):
+                self.events.append({"type": "source_quote", "source": ref["id"], "quote": evidence["quote"]})
         if answer.get("guess"):
-            self.events.append({"type":"thought","status":"unconfirmed","text":str(answer["guess"])})
-        if not options:
-            self.events.append({"type":"floor","value":answer["floor"]})
-            if answer["floor"]=="speak":
-                self.events.append({"type":"player_speech","text":answer["say"]})
-        return answer
+            self.events.append({"type": "thought", "status": "unconfirmed", "text": str(answer["guess"])})
+
+    def _deliver(self, decision, on_speech):
+        self._remember(decision)
+        floor = decision.get("floor", "listen")
+        if floor not in ("speak", "listen"):
+            raise ValueError("invalid floor decision")
+        self.wait_for = decision.get("wait_for") if floor == "listen" else None
+        self.events.append({"type": "floor", "value": floor, "wait_for": self.wait_for})
+        if floor == "speak":
+            result = self._ask("把你自己刚决定要说的意思说给观众听，返回 say。按资料的来源区分已知与猜想。"
+                               "若回头一看已经说过、想再听听，say 也可以留空。",
+                               intention=decision.get("intent", ""))
+            text = result.get("say", "")
+            if not isinstance(text, str):
+                raise ValueError("speech must be text")
+            if text.strip():
+                on_speech(text)
+                self.events.append({"type": "player_speech", "text": text})
 
     def step(self, frame, options, execute, on_speech):
-        """execute must observe a fresh result, or raise on failure. No stale reply is queued."""
+        """execute returns the newly observed result. Choices and endings always interrupt waiting."""
         self.observe(frame)
+        roles = "listen 时可选填 wait_for 为想等的 speaker_role 或 event_kind，空值表示下一画面再定。"
+        task = ("先决定此刻是继续听看（floor=listen）还是有话想说（floor=speak，intent 写给自己看）。"
+                "现在不用写台词。" + roles + "若产生猜想可填 guess；"
+                "引用画面可填 evidence={id,quote}。均可留空。")
         if options:
-            decision = self.decide(options)
-            action = decision["action"]
-            if decision.get("floor") == "speak" and str(decision.get("say") or "").strip():
-                self.events.append({"type":"player_speech","text":decision["say"]})
-                on_speech(decision["say"])
-            result = execute(action)
-            self.events.append({"type":"action","value":action})
-            self.observe(result)
-            frame = result
-        decision = self.decide() if not frame.get("options") else {"floor":"listen"}
-        if decision["floor"] == "speak":
-            on_speech(decision["say"])
-        return decision
+            decision = self._ask("选出要提交的 action（按钮原文）。操作和是否发言分别决定。"+task,
+                                 available=list(options))
+            action = decision.get("action")
+            if action not in options:
+                raise ValueError("action is not available")
+            self._deliver(decision, on_speech)
+            frame = execute(action)
+            self.events.append({"type": "action", "value": action})
+            self.observe(frame)
+            if frame.get("options"):
+                return
+        if self.wait_for and not frame.get("end") and self.wait_for not in (
+                frame.get("event_kind"), frame.get("speaker_role")):
+            return
+        self._deliver(self._ask(task), on_speech)
