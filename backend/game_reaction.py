@@ -163,7 +163,7 @@ class GameReaction:
             if not isinstance(text, str):
                 raise ValueError("speech must be text")
             claims = decision.get("plot_claims")
-            if isinstance(decision.get("speech_draft"), str):
+            if decision.get("say") is None and isinstance(decision.get("speech_draft"), str):
                 draft = decision["speech_draft"]
                 audible = SPOKEN_QUOTE.sub(lambda match: match[2], draft)
                 references = [{"source": int(m[1]), "literal": m[2]} for m in SPOKEN_QUOTE.finditer(draft)]
@@ -232,7 +232,7 @@ class GameReaction:
         """execute returns the newly observed result. Actions remain available while waiting; endings always reopen the floor."""
         self.observe(frame)
         roles = "floor 只决定此刻说或听。另行决定下次何时再考虑发言：wait_for 可以填某个 speaker_role、speaker 或 event_kind 的原值，也可留空表示下一画面再定。两种 floor 都可自由搭配。"
-        task = ("先决定此刻是继续听看（floor=listen）还是现在就开口（floor=speak，speech_draft 填自己拟的观众口播，定稿时可以保留全部）。"
+        task = ("此刻可以继续听看（floor=listen），也可以对观众说话（floor=speak）。已经想好要说什么就填 say，按原话说；想先斟酌再决定才填 speech_draft。两个字段只选一个。"
                 "scene_context 分列前一段的主观想法或口播、已经执行的操作、当前场景的观察。旧场景的姿态或打算是否延续，以当前证据为准。先看 comparison：对照新增的游戏内容和你刚说给观众的原话，自行决定有没有新的反应。"
                 "从所扮演角色的位置出发，此刻自己盼什么、怕什么或直觉如何，有就可记在 expectation，也可留空。猜错也可以，之后再随经历改变。想说出口还是留在心里由你决定，期待和猜测本身无须查证。若草稿把某个具体细节说成了剧情事实，把相应断言列入 plot_claims 以回查原文；没有则留空。"
                 "心里还在琢磨的部分可以记在 guess，留在心里即可。仅在想让观众听见逐字引语时，在口播对应位置写 [[画面id|原文片段]]。仅作依据的原文放在独立 evidence 字段，那里不会被念出。" + roles + "若产生猜想可填 guess；"

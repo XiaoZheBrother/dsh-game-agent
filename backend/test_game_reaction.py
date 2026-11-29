@@ -239,6 +239,14 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(seen[1]["references"], [{"source":0,"literal":"Which door?"}])
         self.assertEqual(spoken, ["The red one."])
 
+    def test_settled_words_are_delivered_without_an_editor_even_with_stale_draft(self):
+        spoken = []
+        def infer(_):
+            self.fail("Unexpected editorial pass")
+        g = GameReaction(infer)
+        g._deliver({"floor":"speak","say":"Oh.","speech_draft":"old draft"}, spoken.append)
+        self.assertEqual(spoken, ["Oh."])
+
     def test_draft_can_be_kept_or_left_unsaid(self):
         for edit, expected in [({"keep":True}, ["One more thing."]), ({"say":""}, [])]:
             answers = iter([{"floor":"speak","speech_draft":"One more thing."}, edit])
