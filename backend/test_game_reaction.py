@@ -197,6 +197,7 @@ class ReactionTests(unittest.TestCase):
         g.step({"scene_id":"station","line":"You arrive."}, [], None, spoken.append)
         panel = g.scene_context()
         self.assertEqual(panel["prior_executed"][-1]["value"], "Board train")
+        self.assertEqual(panel["prior_observations"][-1]["data"]["line"], "You raise a lantern.")
         self.assertEqual(panel["prior_subjective"][-1]["text"], "Call a boat")
         self.assertEqual([e["data"]["line"] for e in panel["current_observations"]], ["You arrive."])
         self.assertEqual(spoken, ["We arrived."])

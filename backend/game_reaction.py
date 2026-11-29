@@ -88,6 +88,8 @@ class GameReaction:
             "prior_subjective": [e for e in prior if e["type"] in
                                  ("thought", "role_expectation", "player_speech")][-4:],
             "prior_executed": [e for e in prior if e["type"] == "action"][-4:],
+            "prior_observations": [e for e in prior if e["type"] == "game_screen"
+                                   and (e["data"].get("line") or e["data"].get("epilogue"))][-4:],
             "current_observations": [e for e in self.events[start:] if e["type"] in
                                      ("game_screen", "action")],
         }
@@ -140,7 +142,8 @@ class GameReaction:
             if isinstance(decision.get("speech_draft"), str):
                 draft = decision["speech_draft"]
                 edit = self._ask("这是你刚拟的口播。自己听一遍这句话的意思，决定到哪里已经说够。"
-                                 "可原样保留、自己定稿，或不开口。返回 {\"keep\":true} 或 {\"say\":\"...\"}；"
+                                 "草稿提到当下人物正在做的事时，对照当前画面；过去观察到的动作、自己选过的操作和当时的打算各有来源。"
+                                 "不确定是否还在延续时，由你决定怎样表达。可原样保留、自己定稿，或不开口。返回 {\"keep\":true} 或 {\"say\":\"...\"}；"
                                  "若修改，plot_claims 只列定稿中需核实的具体剧情断言。", draft=draft)
                 text = draft if edit.get("keep") is True else edit.get("say", "")
                 if edit.get("keep") is not True:
