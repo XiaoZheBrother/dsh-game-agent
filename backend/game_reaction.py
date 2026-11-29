@@ -31,9 +31,9 @@ class GameReaction:
         self.infer = infer
         self.events = []
         self.viewpoint = viewpoint
+        self.wait_for = None
         for event in history:
             self.restore(event)
-        self.wait_for = None
 
     def restore(self, event):
         """Enrich existing records without guessing who heard historic lines."""
@@ -42,6 +42,8 @@ class GameReaction:
             event["channel"] = "audience"
         elif event["type"] == "thought":
             event["channel"] = "private"
+        elif event["type"] == "floor":
+            self.wait_for = event.get("wait_for")
         elif event["type"] == "game_screen":
             self._label_screen(event["data"])
         self.events.append(event)
@@ -95,7 +97,7 @@ class GameReaction:
             floor = floor.get("value")
         if floor not in ("speak", "listen"):
             raise ValueError("invalid floor decision")
-        self.wait_for = wait_for if floor == "listen" and isinstance(wait_for, str) else None
+        self.wait_for = (wait_for.strip() or None) if isinstance(wait_for, str) else None
         self.events.append({"type": "floor", "value": floor, "wait_for": self.wait_for})
         if floor == "speak":
             text = decision.get("say", decision.get("player_speech"))
@@ -135,10 +137,19 @@ class GameReaction:
                 on_speech(text)
                 self.restore({"type": "player_speech", "text": text})
 
+    def _waiting(self, frame):
+        if not self.wait_for or frame.get("end"):
+            return False
+        if self.wait_for in (frame.get("event_kind"), frame.get("speaker_role"), frame.get("speaker")):
+            return False
+        self.events.append({"type": "continued_wait", "source": self.events[-1]["id"],
+                            "wait_for": self.wait_for})
+        return True
+
     def step(self, frame, options, execute, on_speech):
-        """execute returns the newly observed result. Choices and endings always interrupt waiting."""
+        """execute returns the newly observed result. Actions remain available while waiting; endings always reopen the floor."""
         self.observe(frame)
-        roles = "listen 时可选填 wait_for 为想等的 speaker_role 或 event_kind，空值表示下一画面再定。"
+        roles = "floor 只决定此刻说或听。另行决定下次何时再考虑发言：wait_for 可以填某个 speaker_role、speaker 或 event_kind 的原值，也可留空表示下一画面再定。两种 floor 都可自由搭配。"
         task = ("先决定此刻是继续听看（floor=listen）还是现在就开口（floor=speak，say 只填写你此刻真的想让观众听见的原话）。"
                 "先看 comparison：对照新增的游戏内容和你刚说给观众的原话，自行决定有没有新的反应。"
                 "联想、玩笑和感受都可以说。若草稿把某个具体细节说成了剧情事实，把相应断言列入 plot_claims 以回查原文；没有则留空。"
@@ -146,14 +157,17 @@ class GameReaction:
                 "引用画面可填 evidence={id,quote}。均可留空。")
         if options:
             origin = self.events[-1]["id"]
-            decision = self._ask("选出要提交的 action（按钮原文）。操作和是否发言分别决定。"+task,
-                                 available=list(options))
+            waiting = self._waiting(frame)
+            request = "本次只提交 action（按钮原文），发言等待仍在生效。" if waiting else (
+                "选出要提交的 action（按钮原文）。操作和是否发言分别决定。" + task)
+            decision = self._ask(request, available=list(options))
             action = decision.get("action")
             if isinstance(action, dict):
                 action = action.get('value')
             if action not in options:
                 raise ValueError("action is not available")
-            self._deliver(decision, on_speech)
+            if not waiting:
+                self._deliver(decision, on_speech)
             result = execute(action)
             if isinstance(result, ChoiceResult):
                 frame = result.frame
@@ -164,7 +178,6 @@ class GameReaction:
             self.observe(frame)
             if frame.get("options"):
                 return
-        if self.wait_for and not frame.get("end") and self.wait_for not in (
-                frame.get("event_kind"), frame.get("speaker_role")):
+        if self._waiting(frame):
             return
         self._deliver(self._ask(task), on_speech)

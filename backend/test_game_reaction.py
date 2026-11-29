@@ -138,3 +138,22 @@ class ReactionTests(unittest.TestCase):
                          ["A footstep", "A door closes"])
         self.assertEqual(requests[3]["draft"], "The pilot left.")
         self.assertEqual(spoken, ["Maybe a pilot.","Someone left."])
+
+    def test_speak_then_wait_across_action_and_resume_on_matching_speaker(self):
+        spoken = []
+        actions = []
+        plans = iter([{"floor":"speak","say":"Here we go","wait_for":"captain"},
+                      {"action":"Enter","floor":"speak","say":"must not play"},
+                      {"floor":"listen"}])
+        session = GameReaction(lambda _: next(plans))
+        session.step({"speaker":"guide"}, [], None, spoken.append)
+        session = GameReaction(session.infer, session.events)
+        session.step({"speaker":"pilot"}, [], None, spoken.append)
+        def enter(value):
+            actions.append(value)
+            return {"speaker":"captain","line":"Welcome"}
+        session.step({"speaker_role":"interface"}, ["Enter"], enter, spoken.append)
+        self.assertEqual(actions, ["Enter"])
+        self.assertEqual(spoken, ["Here we go"])
+        self.assertIsNone(session.wait_for)
+        self.assertEqual(len([e for e in session.events if e["type"]=="continued_wait"]), 2)
