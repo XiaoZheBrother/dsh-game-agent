@@ -172,7 +172,9 @@ class GameReaction:
         frame = timeline[current]["data"] if current is not None else {}
         at_end = bool(frame.get("end") or frame.get("event_kind") == "ending")
         deferred = [e for e in self.events if e["type"] == "after_play_note"] if at_end else []
-        return dict(viewpoint=self.viewpoint, audience_channels=self.audience_channels, history=timeline, wait_for=self.wait_for,
+        return dict(viewpoint=self.viewpoint, audience_channels=self.audience_channels,
+                    decision_input={"format": "text_event_records", "attached_media": []},
+                    history=timeline, wait_for=self.wait_for,
                     current_screen_position=current, last_acknowledged_screen_position=seen,
                     **({"after_play_notes": deferred} if deferred else {}),
                     comparison={"last_audience_position": last,
@@ -185,7 +187,7 @@ class GameReaction:
             "你在玩游戏。game_screen 是已显示的游戏内容；speaker_role 区分玩家角色、其他角色和旁白。"
             "viewpoint 是你正在扮演的角色；player 的台词是你在剧情内的台词。scene_dialogue 说给同场的 addressees，audience 只说给观众，private 只在心里。旁白、按钮和不明听众的信息单列。"
             "thought 是你的猜想，重复说过不会让它成为剧情事实。action 记录实际提交的操作。"
-            "audience_channels 由录制端注明观众能看到或听到什么。comparison 和 scene_context 中的位置指向 history 的零起始下标，逐字引用仍用画面自身的 id。人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
+            "audience_channels 表示观众端的播放内容。decision_input 是这次决定实际收到的输入；人物语气、音量或动作有无依据，看已送到的记录写了什么。comparison 和 scene_context 中的位置指向 history 的零起始下标，逐字引用仍用画面自身的 id。人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
             json.dumps(dict(self.decision_context(), **payload), ensure_ascii=False)
         )
 
