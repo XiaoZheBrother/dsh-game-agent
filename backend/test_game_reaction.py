@@ -134,11 +134,22 @@ class ReactionTests(unittest.TestCase):
         for line in ("Hello", "A footstep", "A door closes"):
             session.step({"line":line}, [], None, spoken.append)
         comparison = requests[2]["comparison"]
-        self.assertEqual(comparison["last_audience_line"], "Maybe a pilot.")
-        self.assertEqual([e["data"]["line"] for e in comparison["new_game_events"]],
+        timeline = requests[2]["history"]
+        self.assertEqual(timeline[comparison["last_audience_position"]]["text"], "Maybe a pilot.")
+        self.assertEqual([timeline[i]["data"]["line"] for i in comparison["new_game_positions"]],
                          ["A footstep", "A door closes"])
         self.assertEqual(requests[3]["draft"], "The pilot left.")
         self.assertEqual(spoken, ["Maybe a pilot.","Someone left."])
+
+    def test_current_observation_has_one_copy_and_undelivered_text_stays_in_audit(self):
+        g = GameReaction(lambda _: {})
+        g.observe({"chapter":"bridge","line":"The lantern goes out."})
+        g.restore({"type":"speech_edit","draft":"I won.","selected":""})
+        ctx = g.decision_context()
+        self.assertEqual(ctx["scene_context"]["current_observations"], [0])
+        self.assertEqual(json.dumps(ctx).count("The lantern goes out."), 1)
+        self.assertNotIn("I won.", json.dumps(ctx))
+        self.assertEqual(g.events[-1]["draft"], "I won.")
 
     def test_speak_then_wait_across_action_and_resume_on_matching_speaker(self):
         spoken = []

@@ -118,13 +118,27 @@ class GameReaction:
                 result.append({"observed_in":scene, "receipt":event})
         return result
 
+    def decision_context(self):
+        # Keep the audit trail intact. Only actual experiences belong in the player's timeline.
+        kinds = {"game_screen", "action", "unsubmitted_choice", "role_expectation", "thought", "player_speech"}
+        timeline = [e for e in self.events if e["type"] in kinds]
+        positions = {id(event): i for i, event in enumerate(timeline)}
+        recent = self.speech_context()
+        last = next((i for i in reversed(range(len(timeline))) if timeline[i]["type"] == "player_speech"), None)
+        scene = self.scene_context()
+        return dict(viewpoint=self.viewpoint, history=timeline, wait_for=self.wait_for,
+                    comparison={"last_audience_position": last,
+                                "new_game_positions": [positions[id(e)] for e in recent["new_game_events"]]},
+                    scene_context={k: [positions[id(e)] for e in value] if isinstance(value, list) else value
+                                   for k, value in scene.items()})
+
     def _ask(self, task, **payload):
         return self.infer(
             "你在玩游戏。game_screen 是已显示的游戏内容；speaker_role 区分玩家角色、其他角色和旁白。"
             "viewpoint 是你正在扮演的角色；player 的台词是你在剧情内的台词。scene_dialogue 说给同场的 addressees，audience 只说给观众，private 只在心里。旁白、按钮和不明听众的信息单列。"
             "thought 是你的猜想，重复说过不会让它成为剧情事实。action 记录实际提交的操作。"
-            "人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
-            json.dumps(dict(viewpoint=self.viewpoint, history=self.events, comparison=self.speech_context(), scene_context=self.scene_context(), **payload), ensure_ascii=False)
+            "comparison 和 scene_context 中的位置指向 history 的零起始下标，逐字引用仍用画面自身的 id。人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
+            json.dumps(dict(self.decision_context(), **payload), ensure_ascii=False)
         )
 
     def _remember(self, answer):
