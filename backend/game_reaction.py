@@ -1,6 +1,7 @@
 """Ground commentary in visible game events. The adapter labels each speaker's role."""
 from copy import deepcopy
 import json
+import re
 
 
 class GameReaction:
@@ -43,12 +44,20 @@ class GameReaction:
         self.wait_for = wait_for if floor == "listen" and isinstance(wait_for, str) else None
         self.events.append({"type": "floor", "value": floor, "wait_for": self.wait_for})
         if floor == "speak":
-            result = self._ask("把你自己刚决定要说的意思说给观众听，返回 say。按资料的来源区分已知与猜想。"
-                               "若回头一看已经说过、想再听听，say 也可以留空。",
-                               intention=decision.get("intent", ""))
-            text = result.get("say", "")
+            text = decision.get("say", decision.get("player_speech"))
             if not isinstance(text, str):
                 raise ValueError("speech must be text")
+            # Explicit quotations are resolved from visible receipts, never from deliberation.
+            def quote(match):
+                source = int(match[1])
+                literal = match[2]
+                for event in self.events:
+                    if event.get("id") == source and event["type"] == "game_screen":
+                        data = event["data"]
+                        if any(literal in (data.get(key) or "") for key in ("line", "epilogue", "end")):
+                            return literal
+                raise ValueError("speech quotation missing from cited screen")
+            text = re.sub(r"\[\[(\d+)\|([^\]\n]+)\]\]", quote, text)
             if text.strip():
                 on_speech(text)
                 self.events.append({"type": "player_speech", "text": text})
@@ -57,8 +66,8 @@ class GameReaction:
         """execute returns the newly observed result. Choices and endings always interrupt waiting."""
         self.observe(frame)
         roles = "listen 时可选填 wait_for 为想等的 speaker_role 或 event_kind，空值表示下一画面再定。"
-        task = ("先决定此刻是继续听看（floor=listen）还是有话想说（floor=speak，intent 写给自己看）。"
-                "现在不用写台词。" + roles + "若产生猜想可填 guess；"
+        task = ("先决定此刻是继续听看（floor=listen）还是现在就开口（floor=speak，say 只填写你此刻真的想让观众听见的原话）。"
+                "心里还在琢磨的部分可以记在 guess，留在心里即可。直接引用游戏角色原话时用 [[画面id|原文片段]]。" + roles + "若产生猜想可填 guess；"
                 "引用画面可填 evidence={id,quote}。均可留空。")
         if options:
             decision = self._ask("选出要提交的 action（按钮原文）。操作和是否发言分别决定。"+task,
