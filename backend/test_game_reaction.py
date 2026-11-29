@@ -183,6 +183,8 @@ class ReactionTests(unittest.TestCase):
 
     def test_fact_check_changes_only_original_spans_and_keeps_reason_private(self):
         from game_reaction import apply_fact_edits
+        with self.assertRaises(ValueError):
+            apply_fact_edits("Hello.", {"keep":True, "silent":True})
         text = "We saw a captain and a pilot. I miss them."
         edits = [{"original":"a pilot","replacement":"a captain"},
                  {"original":"a captain","replacement":"a visitor"}]
@@ -215,6 +217,15 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(history[ctx["current_screen_position"]]["data"]["line"], "Welcome!")
         self.assertEqual(history[ctx["last_acknowledged_screen_position"]]["data"]["line"], "I accept")
         self.assertIsNone(ctx["comparison"]["last_audience_position"])
+
+    def test_unsent_scene_reply_requires_an_audience_decision(self):
+        for revision, expected in [({}, []), ({"audience_text":"I wish I could ask."}, ["I wish I could ask."])]:
+            answers = iter([{"say":"You heard me?", "channel":"scene_dialogue"}, revision])
+            g = GameReaction(lambda _:next(answers))
+            spoken = []
+            g.step({"line":"The character sits down."}, [], None, spoken.append)
+            self.assertEqual(spoken, expected)
+            self.assertFalse(any(e["type"] == "action" for e in g.events))
 
     def test_live_player_can_read_an_older_line_without_performing_a_draft_action(self):
         history = [{"type":"player_speech","text":"Earlier remark."},

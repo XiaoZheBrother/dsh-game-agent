@@ -30,6 +30,8 @@ SPOKEN_QUOTE = re.compile(r"\[\[((?:note:)?\d+)\|([^\]\n]+)\]\]")
 
 
 def apply_fact_edits(text, review):
+    if review.get("keep") is True and review.get("silent") is True:
+        raise ValueError("Conflicting keep and silent decisions")
     if review.get("keep") is True:
         return text
     if review.get("silent") is True:
@@ -274,6 +276,17 @@ class GameReaction:
                             **({"wait_mode":"selector"} if self.wait_for else {}),
                             **({"wait_intent":self.wait_intent} if self.wait_intent else {})})
         if floor == "speak":
+            if decision.get("channel") in ("scene_dialogue", "private") and decision.get("say"):
+                self.events.append({"type":"unspoken_intent","channel":decision["channel"],
+                                    "text":decision["say"]})
+                clarification = self._ask(
+                    "刚才拟的那句话标给了游戏人物或自己，并未播出。剧情内只有游戏接受的对白操作能送达。"
+                    "此刻若另有想让观众听见的话，可返回 audience_text 原话；继续玩可返回 {}。",
+                    intended_channel=decision["channel"], unsent=decision["say"])
+                audible = clarification.get("audience_text")
+                if not isinstance(audible, str) or not audible.strip():
+                    return
+                decision = dict(clarification, say=audible)
             text = decision.get("say", decision.get("player_speech"))
             if text is None and isinstance(decision.get('speech'), dict):
                 speech = decision['speech']
