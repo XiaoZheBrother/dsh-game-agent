@@ -31,6 +31,12 @@ def experience(records, source):
     return {"scene": frame["data"], "scene_event": frame["id"],
             "viewpoint": next((e["viewpoint"] for e in reversed(past)
                                if e.get("viewpoint")), None),
+            "last_in_game_player_line": next((e for e in reversed(past)
+                                              if (e["type"] == "game_screen"
+                                                  and e["data"].get("speaker_role") == "player"
+                                                  and e["data"].get("line"))
+                                              or (e["type"] == "action" and e.get("kind") == "dialogue"
+                                                  and e.get("line"))), None),
             "my_recent_actions": [e for e in past if e["type"] == "action"][-2:],
             "my_recent_expectation": next((e for e in reversed(past)
                                             if e["type"] == "role_expectation"), None),
