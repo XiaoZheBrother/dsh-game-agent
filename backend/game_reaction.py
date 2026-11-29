@@ -221,7 +221,14 @@ class GameReaction:
             if isinstance(action, dict):
                 action = action.get('value')
             if action not in options:
-                raise ValueError("action is not available")
+                self.restore({"type": "unsubmitted_choice", "source": origin, "proposed": action})
+                retry = self._ask("刚才的选择未匹配任何可用按钮，游戏仍停在原处。"
+                                  "请自行选择，返回 action 为当前按钮的完整原文。", available=list(options))
+                action = retry.get("action")
+                if action not in options:
+                    raise ValueError("action is not available after reselection")
+                # A correction changes only the selection. Reconsider speech on the resulting screen.
+                decision = {"floor": "listen", "wait_for": self.wait_for}
             if not waiting:
                 self._deliver(decision, on_speech)
             result = execute(action)

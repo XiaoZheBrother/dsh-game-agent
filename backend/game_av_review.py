@@ -2,6 +2,7 @@
 import argparse
 import base64
 import hashlib
+import importlib
 import importlib.util
 import json
 from pathlib import Path
@@ -36,7 +37,7 @@ def experience(records, source):
             "my_delivered_line": events[i]}
 
 
-def first_listen(url, ff, film, event, persona, recording, index):
+def first_listen(url, ff, film, event, persona, recording, index, actor=None):
     """Send the original frames and mix once, with their production provenance."""
     at, duration = event["output_at"], event["duration"]
     start = max(0, at - 1.5)
@@ -76,19 +77,40 @@ def first_listen(url, ff, film, event, persona, recording, index):
                    "\n看画面并听完整混音和分轨后，自己决定整段保留（keep）还是在某处收口（stop）。"
                    "请用 JSON 返回 decision、endpoint、reason。收口时 endpoint 为原话中唯一对应的连续尾词；"
                    "保留时 endpoint 为空。reason 写下你的真实取舍。")
+    if actor:
+        instruction = ("你是记录游戏录像的视听工具。第一至四张图按播放顺序排列，随后是混音、"
+                       "游戏原声和大肥鱼配音独轨。根据实际可辨的声音和画面，用几句普通中文记录"
+                       "画面在配音期间的变化、配音的语速停顿与重音、游戏里可听见的声音。"
+                       "分辨不清可留空。不要代替玩家决定去留。")
     payload = {"messages": [{"role": "system", "content": instruction}, {"role":"user","content":parts}],
-               "response_format":{"type":"json_object"}, "temperature": .35, "seed": 17,
-               "max_tokens": 550, "chat_template_kwargs": {"enable_thinking": False}}
+               **({} if actor else {"response_format": {"type": "json_object"}}), "temperature": .35, "seed": 17,
+               "max_tokens": 1100, "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=180) as response:
         choice = json.load(response)["choices"][0]
-    return {"final": choice["message"]["content"], "finish_reason": choice["finish_reason"],
+    if actor and choice["finish_reason"] != "stop":
+        raise ValueError("Incomplete audiovisual observation")
+    observation = choice["message"]["content"]
+    final = observation
+    if actor:
+        if not observation.strip() or observation.strip() in {"空", "无"}:
+            raise ValueError("No usable audiovisual observation")
+        packet = {"gameplay_at_speech": event["experience"],
+                  "recorded_voice_seconds": event["duration"],
+                  "perception_model_report_unverified": observation}
+        prompt = (persona + "\n你在回听自己刚玩过的这一段。下面是试玩回执和视听工具的观察。"
+                  "这次由你自己决定整段保留还是在哪儿收口。返回 JSON，decision 为 keep 或 stop，"
+                  "endpoint 为收口处唯一的连续原字，整段保留时留空，reason 为你的理由。\n"
+                  + json.dumps(packet, ensure_ascii=False))
+        final = actor(prompt)
+    return {"final": final, "finish_reason": choice["finish_reason"],
+            "observation": observation if actor else None,
             "inputs": evidence, "game_audio_source": str(recording/"game-music.wav"),
             "commentary_source": str(recording/f"say{index}.wav")}
 
 
-def review(recording, film, index, backend, config, persona, output):
+def review(recording, film, index, backend, config, persona, output, actor=None):
     from imageio_ffmpeg import get_ffmpeg_exe
     from faster_whisper import WhisperModel
 
@@ -109,7 +131,7 @@ def review(recording, film, index, backend, config, persona, output):
     spec.loader.exec_module(reviewer)
     ff = get_ffmpeg_exe()
     with output.with_suffix(".log").open("wb") as log, reviewer.server(config, log) as url:
-        decision = first_listen(url, ff, film, event, persona, recording, index)
+        decision = first_listen(url, ff, film, event, persona, recording, index, actor)
     full = reviewer.letters(event["text"])
     wanted = ""
     try:
@@ -150,6 +172,11 @@ if __name__ == "__main__":
     for name in ("recording", "film", "backend", "config", "persona", "output"):
         p.add_argument("--"+name, type=Path, required=True)
     p.add_argument("--index", type=int, required=True)
+    p.add_argument("--actor", help="Gameplay decision function, as module:callable")
     a = p.parse_args()
+    actor = None
+    if a.actor:
+        module, name = a.actor.split(":", 1)
+        actor = getattr(importlib.import_module(module), name)
     review(a.recording, a.film, a.index, a.backend, json.loads(read(a.config)),
-           read(a.persona), a.output)
+           read(a.persona), a.output, actor)

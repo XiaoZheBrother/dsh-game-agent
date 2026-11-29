@@ -173,6 +173,19 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(spoken, ["Maybe they waited."])
 
 
+    def test_unavailable_choice_is_never_applied_or_spoken(self):
+        answers = iter([{"action":"wrong", "floor":"speak", "say":"I went there."},
+                        {"action":"Stay"}])
+        g = GameReaction(lambda _: next(answers))
+        moves, speech = [], []
+        def execute(action):
+            moves.append(action)
+            return {"options":["Continue"]}
+        g.step({"line":"Choose"}, ["Stay"], execute, speech.append)
+        self.assertEqual(moves, ["Stay"])
+        self.assertEqual(speech, [])
+        self.assertEqual([e["proposed"] for e in g.events if e["type"]=="unsubmitted_choice"], ["wrong"])
+
     def test_bad_quote_can_be_rephrased_without_reselecting_action(self):
         answers = iter([{"floor":"speak","action":"Go","say":"[[0|「Hello」]]"},
                         {"say":"They greeted me."}])
