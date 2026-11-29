@@ -174,6 +174,8 @@ class GameReaction:
         positions = {id(event): i for i, event in enumerate(timeline)}
         current = next((i for i in reversed(range(len(timeline)))
                         if timeline[i]["type"] == "game_screen"), None)
+        if current is not None:
+            timeline[current] = dict(timeline[current], currently_visible=True)
         # A decision to listen already acknowledged that screen, even though no audio was emitted.
         seen = None
         screen = None
@@ -190,19 +192,19 @@ class GameReaction:
         deferred = [e for e in self.events if e["type"] == "after_play_note"] if at_end and self._reviewing else []
         return dict(viewpoint=self.viewpoint, audience_channels=self.audience_channels,
                     decision_input={"format": "text_event_records", "attached_media": []},
-                    history=timeline, wait_for=self.wait_for,
+                    wait_for=self.wait_for,
                     **({"wait_intent":self.wait_intent} if self.wait_intent else {}),
                     current_screen_position=current, last_acknowledged_screen_position=seen,
                     **({"after_play_notes": deferred} if deferred else {}),
                     comparison={"last_audience_position": last,
                                 "new_game_positions": [positions[id(e)] for e in recent["new_game_events"]]},
                     scene_context={k: [positions[id(e)] for e in value] if isinstance(value, list) else value
-                                   for k, value in scene.items()})
+                                   for k, value in scene.items()}, history=timeline)
 
     def _ask(self, task, **payload):
         return self.infer(
             "你在玩游戏。game_screen 是已显示的游戏内容；speaker_role 区分玩家角色、其他角色和旁白。"
-            "viewpoint 是你正在扮演的角色；player 的台词是你在剧情内的台词。scene_dialogue 说给同场的 addressees，audience 只说给观众，private 只在心里。旁白、按钮和不明听众的信息单列。"
+            "标有 currently_visible 的记录是屏幕此刻显示的这一页。viewpoint 是你正在扮演的角色；player 的台词是你在剧情内的台词。scene_dialogue 说给同场的 addressees，audience 只说给观众，private 只在心里。旁白、按钮和不明听众的信息单列。"
             "thought 是你的猜想，重复说过不会让它成为剧情事实。action 记录实际提交的操作。"
             "audience_channels 表示观众端的播放内容。decision_input 是这次决定实际收到的输入；人物语气、音量或动作有无依据，看已送到的记录写了什么。comparison 和 scene_context 中的位置指向 history 的零起始下标，逐字引用仍用画面自身的 id。人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
             json.dumps(dict(self.decision_context(), **payload), ensure_ascii=False)
@@ -338,6 +340,14 @@ class GameReaction:
                     text = ""
                 self.events.append({"type":"quote_resolution", "spoken":bool(text.strip())})
             if text.strip():
+                previous = self.speech_context()["last_audience_line"]
+                if previous and text.strip() == previous.strip():
+                    answer = self._ask("这句和你刚才已经说出口的话逐字相同。若此刻想再说一次，返回 repeat=true；也可以继续玩，返回 {}。", delivered=previous)
+                    repeat = answer.get("repeat") is True
+                    self.events.append({"type":"repeat_decision","repeat":repeat,
+                                        "recognized":not answer or isinstance(answer.get("repeat"), bool)})
+                    if not repeat:
+                        return
                 on_speech(text)
                 self.restore({"type": "player_speech", "text": text})
 

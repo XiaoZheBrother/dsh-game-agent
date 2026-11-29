@@ -216,6 +216,21 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(history[ctx["last_acknowledged_screen_position"]]["data"]["line"], "I accept")
         self.assertIsNone(ctx["comparison"]["last_audience_position"])
 
+    def test_repeat_remains_the_players_choice_on_the_new_screen(self):
+        for explicit in (False, True):
+            prompts = []
+            answers = iter([{"say":"Wait!"}, {"say":"Wait!"}, {"repeat":explicit}])
+            def infer(prompt):
+                prompts.append(json.loads(prompt.splitlines()[-1]))
+                return next(answers)
+            g = GameReaction(infer)
+            spoken = []
+            for line in ("One step.", "Another step."):
+                g.step({"line":line}, [], None, spoken.append)
+            visible = [e for e in prompts[-1]["history"] if e.get("currently_visible")]
+            self.assertEqual([e["data"]["line"] for e in visible], ["Another step."])
+            self.assertEqual(spoken, ["Wait!"] * (1 + explicit))
+
     def test_ending_note_quote_resolves_from_its_own_source_only(self):
         for ref, expected in [("note:0|try again", ["try again"]), ("note:3|try again", []),
                               ("note:0|I wanted to win", []), ("0|try again", [])]:
