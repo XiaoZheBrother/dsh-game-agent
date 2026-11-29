@@ -14,6 +14,16 @@ class ReactionTests(unittest.TestCase):
             self.assertEqual(heard, [confirmed] if confirmed else [])
             self.assertEqual(session.events[-1]["type"], "player_speech" if confirmed else "speech_confirmation")
 
+    def test_action_turn_can_continue_silently_or_speak_without_floor_metadata(self):
+        answers = iter([{}, {"say":"Wait, that was yours?"}, {"floor":"listen","say":"unused"}])
+        session = GameReaction(lambda _: next(answers))
+        spoken = []
+        for line in ("A photo falls out.", "I lost it.", "Thanks."):
+            session.step({"line":line}, [], None, spoken.append)
+        self.assertEqual(spoken, ["Wait, that was yours?"])
+        self.assertEqual([e["value"] for e in session.events if e["type"] == "floor"],
+                         ["listen", "speak", "listen"])
+
     def test_wait_for_other_then_decide_after_observing(self):
         prompts = []
         responses = iter([
