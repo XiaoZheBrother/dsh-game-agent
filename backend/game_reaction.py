@@ -29,6 +29,31 @@ class ChoiceResult:
 SPOKEN_QUOTE = re.compile(r"\[\[(\d+)\|([^\]\n]+)\]\]")
 
 
+def apply_fact_edits(text, review):
+    if review.get("keep") is True:
+        return text
+    if review.get("silent") is True:
+        return ""
+    edits = review.get("edits")
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("Expected keep, silent or localized edits")
+    spans = []
+    for edit in edits:
+        old = edit.get("original") if isinstance(edit, dict) else None
+        new = edit.get("replacement") if isinstance(edit, dict) else None
+        if not isinstance(old, str) or not old or not isinstance(new, str) or text.count(old) != 1:
+            raise ValueError("Each edit must identify one original passage")
+        start = text.index(old)
+        spans.append((start, start + len(old), new))
+    boundary = len(text)
+    for start, end, new in sorted(spans, reverse=True):
+        if end > boundary:
+            raise ValueError("Fact edits overlap")
+        text = text[:start] + new + text[end:]
+        boundary = start
+    return text
+
+
 class GameReaction:
     def __init__(self, infer, history=(), *, viewpoint=None):
         self.infer = infer
@@ -193,12 +218,22 @@ class GameReaction:
                 review = self._ask(
                     "只核对草稿里被当作剧情事实的具体断言。逐项对照游戏原文（含已生效对白），"
                     "把口播放回此刻的语境：引用能证明当时看见的事；若把两个场景里的事物当成同一个，另看两者之间的联系有无依据。可以自然地联想和猜测。自己的口播和猜想不能作证。只改说成事实而缺乏支持的部分，保留作为个人期待、猜测、玩笑和感受的表达。"
-                    "成立则返回 {\"keep\":true}；否则自己重说或沉默，返回 {\"say\":\"...\"}。",
+                    "成立返回 keep=true；需改时返回 edits 数组，每项 original 为原稿中唯一的待改片段，replacement 仅填替换后实际要说的词，删除则留空。可选 silent=true。核对理由如有放在私有 reason。",
                     draft=text, plot_claims=claims, claim_sources=self.claim_sources(claims))
-                if review.get("keep") is not True:
-                    text = review.get("say")
-                    if not isinstance(text, str):
-                        raise ValueError("fact review must retain or replace the draft")
+                try:
+                    text = apply_fact_edits(text, review)
+                except ValueError as error:
+                    self.events.append({"type":"fact_review_rejected", "detail":str(error)})
+                    retry = self._ask("上次核对结果无法对应原稿。选择 keep、silent 或 edits；每项 original "
+                                      "须在原稿中唯一出现，replacement 是替换后实际要说的话。",
+                                      draft=text, invalid_review=review)
+                    review = retry
+                    try:
+                        text = apply_fact_edits(text, review)
+                    except ValueError as error:
+                        self.events.append({"type":"fact_review_rejected","detail":str(error)})
+                        text = ""
+                self.events.append({"type":"fact_review","channel":"private","review":review,"selected":text})
             # Explicit quotations are resolved from visible receipts, never from deliberation.
             def quote(match):
                 source = int(match[1])

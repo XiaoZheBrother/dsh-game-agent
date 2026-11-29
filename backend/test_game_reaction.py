@@ -125,7 +125,7 @@ class ReactionTests(unittest.TestCase):
         answers = iter([{"floor":"speak","say":"Maybe a pilot."},
                         {"floor":"listen"},
                         {"floor":"speak","say":"The pilot left.","plot_claims":["The pilot left."]},
-                        {"say":"Someone left."}])
+                        {"edits":[{"original":"The pilot","replacement":"Someone"}],"reason":"identity uncertain"}])
         def infer(prompt):
             requests.append(json.loads(prompt.splitlines()[-1]))
             return next(answers)
@@ -140,6 +140,30 @@ class ReactionTests(unittest.TestCase):
                          ["A footstep", "A door closes"])
         self.assertEqual(requests[3]["draft"], "The pilot left.")
         self.assertEqual(spoken, ["Maybe a pilot.","Someone left."])
+
+    def test_fact_check_changes_only_original_spans_and_keeps_reason_private(self):
+        from game_reaction import apply_fact_edits
+        text = "We saw a captain and a pilot. I miss them."
+        edits = [{"original":"a pilot","replacement":"a captain"},
+                 {"original":"a captain","replacement":"a visitor"}]
+        self.assertEqual(apply_fact_edits(text, {"edits":edits,"reason":"internal"}),
+                         "We saw a visitor and a captain. I miss them.")
+        for invalid in ([{"original":"We","replacement":"I"},{"original":"We saw","replacement":""}],
+                        [{"original":" a ","replacement":" " }]):
+            with self.assertRaises(ValueError):
+                apply_fact_edits(text, {"edits":invalid})
+
+    def test_invalid_review_cannot_block_game_action_or_send_internal_reason(self):
+        decisions = iter([{"floor":"speak","action":"Enter","say":"Hello.","plot_claims":["arrival"]},
+                          {"edits":[]},{"say":"I am checking facts."}])
+        g = GameReaction(lambda _:next(decisions))
+        moves, spoken = [], []
+        def execute(action):
+            moves.append(action)
+            return {"options":["Continue"]}
+        g.step({"line":"A door"}, ["Enter"], execute, spoken.append)
+        self.assertEqual((moves,spoken), (["Enter"],[]))
+        self.assertEqual(sum(e["type"]=="fact_review_rejected" for e in g.events),2)
 
     def test_current_observation_has_one_copy_and_undelivered_text_stays_in_audit(self):
         g = GameReaction(lambda _: {})
