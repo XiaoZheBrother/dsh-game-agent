@@ -374,7 +374,8 @@ class GameReaction:
             origin = self.events[-1]["id"]
             waiting = self._waiting(frame)
             request = "本次只提交 action（按钮原文），发言等待仍在生效。" if waiting else (
-                "用 action 提交你选的按钮原文。" + task)
+                "用 action 提交你选的按钮原文。此刻尚未按下按钮，say 会在按下前播给观众。"
+                "单独返回 action 就会继续游戏；按钮实际让角色说了什么或做了什么，以随后的 action 回执为准。" + task)
             decision = self._ask(request, available=list(options))
             action = selected_button(decision)
             if action not in options:
