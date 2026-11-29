@@ -185,3 +185,26 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(actions, ["Go"])
         self.assertEqual(spoken, ["They greeted me."])
         self.assertTrue(any(e["type"]=="quote_rejected" for e in session.events))
+
+    def test_scene_transition_and_voluntary_draft_ending(self):
+        answers = iter([{"floor":"speak","speech_draft":"We arrived. I wonder where next."},
+                        {"say":"We arrived."}])
+        g = GameReaction(lambda _:next(answers))
+        g.observe({"scene_id":"harbor","line":"You raise a lantern."})
+        g.restore({"type":"thought","text":"Call a boat"})
+        g.restore({"type":"action","kind":"action","value":"Board train"})
+        spoken = []
+        g.step({"scene_id":"station","line":"You arrive."}, [], None, spoken.append)
+        panel = g.scene_context()
+        self.assertEqual(panel["prior_executed"][-1]["value"], "Board train")
+        self.assertEqual(panel["prior_subjective"][-1]["text"], "Call a boat")
+        self.assertEqual([e["data"]["line"] for e in panel["current_observations"]], ["You arrive."])
+        self.assertEqual(spoken, ["We arrived."])
+
+    def test_draft_can_be_kept_or_left_unsaid(self):
+        for edit, expected in [({"keep":True}, ["One more thing."]), ({"say":""}, [])]:
+            answers = iter([{"floor":"speak","speech_draft":"One more thing."}, edit])
+            g = GameReaction(lambda _:next(answers))
+            spoken = []
+            g.step({"line":"End"}, [], None, spoken.append)
+            self.assertEqual(spoken, expected)

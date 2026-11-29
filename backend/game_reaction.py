@@ -69,13 +69,36 @@ class GameReaction:
         return {"last_audience_line": self.events[last]["text"] if last >= 0 else None,
                 "new_game_events": changes}
 
+    def scene_context(self):
+        """Use adapter scene identifiers; never infer a transition from dialogue words."""
+        current = None
+        start = 0
+        for i, e in enumerate(self.events):
+            if e["type"] != "game_screen":
+                continue
+            frame = e["data"]
+            key = frame.get("scene_id") or frame.get("chapter")
+            if key and key != current:
+                start, current = i, key
+        if current is None:
+            return {}
+        prior = self.events[:start]
+        return {
+            "scene": current,
+            "prior_subjective": [e for e in prior if e["type"] in
+                                 ("thought", "role_expectation", "player_speech")][-4:],
+            "prior_executed": [e for e in prior if e["type"] == "action"][-4:],
+            "current_observations": [e for e in self.events[start:] if e["type"] in
+                                     ("game_screen", "action")],
+        }
+
     def _ask(self, task, **payload):
         return self.infer(
             "你在玩游戏。game_screen 是已显示的游戏内容；speaker_role 区分玩家角色、其他角色和旁白。"
             "viewpoint 是你正在扮演的角色；player 的台词是你在剧情内的台词。scene_dialogue 说给同场的 addressees，audience 只说给观众，private 只在心里。旁白、按钮和不明听众的信息单列。"
             "thought 是你的猜想，重复说过不会让它成为剧情事实。action 记录实际提交的操作。"
             "人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
-            json.dumps(dict(viewpoint=self.viewpoint, history=self.events, comparison=self.speech_context(), **payload), ensure_ascii=False)
+            json.dumps(dict(viewpoint=self.viewpoint, history=self.events, comparison=self.speech_context(), scene_context=self.scene_context(), **payload), ensure_ascii=False)
         )
 
     def _remember(self, answer):
@@ -109,9 +132,20 @@ class GameReaction:
                 speech = decision['speech']
                 if speech.get('channel') == 'audience':
                     text = speech.get('text')
+            if text is None:
+                text = decision.get("speech_draft")
             if not isinstance(text, str):
                 raise ValueError("speech must be text")
             claims = decision.get("plot_claims")
+            if isinstance(decision.get("speech_draft"), str):
+                draft = decision["speech_draft"]
+                edit = self._ask("这是你刚拟的口播。自己听一遍这句话的意思，决定到哪里已经说够。"
+                                 "可原样保留、自己定稿，或不开口。返回 {\"keep\":true} 或 {\"say\":\"...\"}；"
+                                 "若修改，plot_claims 只列定稿中需核实的具体剧情断言。", draft=draft)
+                text = draft if edit.get("keep") is True else edit.get("say", "")
+                if edit.get("keep") is not True:
+                    claims = edit.get("plot_claims", claims) if text else []
+                self.events.append({"type":"speech_edit","draft":draft,"selected":text})
             if claims:
                 review = self._ask(
                     "只核对草稿里被当作剧情事实的具体断言。逐项对照游戏原文（含已生效对白），"
@@ -169,8 +203,8 @@ class GameReaction:
         """execute returns the newly observed result. Actions remain available while waiting; endings always reopen the floor."""
         self.observe(frame)
         roles = "floor 只决定此刻说或听。另行决定下次何时再考虑发言：wait_for 可以填某个 speaker_role、speaker 或 event_kind 的原值，也可留空表示下一画面再定。两种 floor 都可自由搭配。"
-        task = ("先决定此刻是继续听看（floor=listen）还是现在就开口（floor=speak，say 只填写你此刻真的想让观众听见的原话）。"
-                "先看 comparison：对照新增的游戏内容和你刚说给观众的原话，自行决定有没有新的反应。"
+        task = ("先决定此刻是继续听看（floor=listen）还是现在就开口（floor=speak，speech_draft 填自己拟的观众口播，定稿时可以保留全部）。"
+                "scene_context 分列前一段的主观想法或口播、已经执行的操作、当前场景的观察。旧场景的姿态或打算是否延续，以当前证据为准。先看 comparison：对照新增的游戏内容和你刚说给观众的原话，自行决定有没有新的反应。"
                 "从所扮演角色的位置出发，此刻自己盼什么、怕什么或直觉如何，有就可记在 expectation，也可留空。猜错也可以，之后再随经历改变。想说出口还是留在心里由你决定，期待和猜测本身无须查证。若草稿把某个具体细节说成了剧情事实，把相应断言列入 plot_claims 以回查原文；没有则留空。"
                 "心里还在琢磨的部分可以记在 guess，留在心里即可。直接引用游戏角色原话时用 [[画面id|原文片段]]。" + roles + "若产生猜想可填 guess；"
                 "引用画面可填 evidence={id,quote}。均可留空。")
