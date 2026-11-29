@@ -186,6 +186,17 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(history[ctx["last_acknowledged_screen_position"]]["data"]["line"], "I accept")
         self.assertIsNone(ctx["comparison"]["last_audience_position"])
 
+    def test_ending_note_quote_resolves_from_its_own_source_only(self):
+        for ref, expected in [("note:0|try again", ["try again"]), ("note:3|try again", []),
+                              ("note:0|I wanted to win", []), ("0|try again", [])]:
+            answers = iter([{"floor":"listen","save_for_after_play":"try again"},
+                            {"floor":"speak","say":"[[" + ref + "]]"}, {"say":""}])
+            session = GameReaction(lambda _: next(answers))
+            spoken = []
+            session.step({"line":"hello"}, [], None, spoken.append)
+            session.step({"end":"finished"}, [], None, spoken.append)
+            self.assertEqual(spoken, expected)
+
     def test_optional_ending_note_survives_restore_and_never_auto_speaks(self):
         g = GameReaction(lambda _: {"floor":"listen","save_for_after_play":"A hunch about doors."})
         g.step({"line":"Open?"}, [], None, self.fail)

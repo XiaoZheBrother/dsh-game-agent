@@ -26,7 +26,7 @@ class ChoiceResult:
         return event
 
 
-SPOKEN_QUOTE = re.compile(r"\[\[(\d+)\|([^\]\n]+)\]\]")
+SPOKEN_QUOTE = re.compile(r"\[\[((?:note:)?\d+)\|([^\]\n]+)\]\]")
 
 
 def apply_fact_edits(text, review):
@@ -246,7 +246,7 @@ class GameReaction:
             if decision.get("say") is None and isinstance(decision.get("speech_draft"), str):
                 draft = decision["speech_draft"]
                 audible = SPOKEN_QUOTE.sub(lambda match: match[2], draft)
-                references = [{"source": int(m[1]), "literal": m[2]} for m in SPOKEN_QUOTE.finditer(draft)]
+                references = [{"source": int(m[1]) if m[1].isdigit() else m[1], "literal": m[2]} for m in SPOKEN_QUOTE.finditer(draft)]
                 edit = self._ask("draft 是观众会实际听见的连续原话，引用处已展开；references 仅供核对。自己决定怎样说、说到哪里。"
                                  "草稿提到当下人物正在做的事时，对照当前画面；过去观察到的动作、自己选过的操作和当时的打算各有来源。"
                                  "不确定是否还在延续时，由你决定怎样表达。可原样保留、自己定稿，或不开口。返回 {\"keep\":true} 或 {\"say\":\"...\"}；"
@@ -277,8 +277,14 @@ class GameReaction:
                 self.events.append({"type":"fact_review","channel":"private","review":review,"selected":text})
             # Explicit quotations are resolved from visible receipts, never from deliberation.
             def quote(match):
-                source = int(match[1])
                 literal = match[2]
+                if match[1].startswith("note:"):
+                    origin = int(match[1][5:])
+                    notes = self.decision_context().get("after_play_notes", [])
+                    if any(n.get("source") == origin and literal in n["text"] for n in notes):
+                        return literal
+                    raise ValueError("quotation missing from available player notes")
+                source = int(match[1])
                 for event in self.events:
                     if event.get("id") == source and event["type"] == "game_screen":
                         data = event["data"]
@@ -322,7 +328,7 @@ class GameReaction:
         """execute returns the newly observed result. Actions remain available while waiting; endings always reopen the floor."""
         self.observe(frame)
         roles = "floor 只决定此刻说或听。另行决定下次何时再考虑发言：wait_for 可以填某个 speaker_role、speaker 或 event_kind 的原值，也可留空表示下一画面再定。两种 floor 都可自由搭配。"
-        task = ("此刻可以继续听看（floor=listen），也可以对观众说话（floor=speak）。已经想好要说什么就填 say，按原话说；想先斟酌再决定才填 speech_draft。两个字段只选一个。想留到这次游玩结束再考虑的感想，可以写入私人的 save_for_after_play，也可以留空。到结局会看到自己留的便签，提不提随你。"
+        task = ("此刻可以继续听看（floor=listen），也可以对观众说话（floor=speak）。已经想好要说什么就填 say，按原话说；想先斟酌再决定才填 speech_draft。两个字段只选一个。想留到这次游玩结束再考虑的感想，可以写入私人的 save_for_after_play，也可以留空。到结局会看到自己留的便签，提不提随你。说到「我当时写过」时，用 [[note:来源画面编号|便签原文片段]] 引用当时的话。你现在新想到的可以直接说。"
                 "scene_context 分列前一段的主观想法或口播、已经执行的操作、当前场景的观察。旧场景的姿态或打算是否延续，以当前证据为准。current_screen_position 指向眼前这一页，last_acknowledged_screen_position 是上次决定或继续等待时已经看过的页。comparison 保留上次出声以来的经历供回想。你现在怎么玩、想不想说，都由你决定。"
                 "从所扮演角色的位置出发，此刻自己盼什么、怕什么或直觉如何，有就可记在 expectation，也可留空。猜错也可以，之后再随经历改变。想说出口还是留在心里由你决定，期待和猜测本身无须查证。若草稿把某个具体细节说成了剧情事实，把相应断言列入 plot_claims 以回查原文；没有则留空。"
                 "心里还在琢磨的部分可以记在 guess，留在心里即可。仅在想让观众听见逐字引语时，在口播对应位置写 [[画面id|原文片段]]。仅作依据的原文放在独立 evidence 字段，那里不会被念出。" + roles + "若产生猜想可填 guess；"
