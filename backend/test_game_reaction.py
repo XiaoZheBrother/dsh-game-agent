@@ -165,6 +165,17 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual((moves,spoken), (["Enter"],[]))
         self.assertEqual(sum(e["type"]=="fact_review_rejected" for e in g.events),2)
 
+    def test_waiting_updates_read_position_without_fabricating_speech(self):
+        g = GameReaction(lambda _: {"floor":"listen","wait_for":"host"})
+        g.step({"line":"A question","speaker":"host"}, [], None, self.fail)
+        g.step({"line":"I accept","speaker":"player"}, [], None, self.fail)
+        g.observe({"line":"Welcome!","speaker":"host"})
+        ctx = GameReaction(g.infer, g.events).decision_context()
+        history = ctx["history"]
+        self.assertEqual(history[ctx["current_screen_position"]]["data"]["line"], "Welcome!")
+        self.assertEqual(history[ctx["last_acknowledged_screen_position"]]["data"]["line"], "I accept")
+        self.assertIsNone(ctx["comparison"]["last_audience_position"])
+
     def test_current_observation_has_one_copy_and_undelivered_text_stays_in_audit(self):
         g = GameReaction(lambda _: {})
         g.observe({"chapter":"bridge","line":"The lantern goes out."})
