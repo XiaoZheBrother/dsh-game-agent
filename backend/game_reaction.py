@@ -169,8 +169,12 @@ class GameReaction:
         recent = self.speech_context()
         last = next((i for i in reversed(range(len(timeline))) if timeline[i]["type"] == "player_speech"), None)
         scene = self.scene_context()
+        frame = timeline[current]["data"] if current is not None else {}
+        at_end = bool(frame.get("end") or frame.get("event_kind") == "ending")
+        deferred = [e for e in self.events if e["type"] == "after_play_note"] if at_end else []
         return dict(viewpoint=self.viewpoint, audience_channels=self.audience_channels, history=timeline, wait_for=self.wait_for,
                     current_screen_position=current, last_acknowledged_screen_position=seen,
+                    **({"after_play_notes": deferred} if deferred else {}),
                     comparison={"last_audience_position": last,
                                 "new_game_positions": [positions[id(e)] for e in recent["new_game_events"]]},
                     scene_context={k: [positions[id(e)] for e in value] if isinstance(value, list) else value
@@ -192,6 +196,12 @@ class GameReaction:
                         and e["id"] == evidence.get("id")), None)
             if ref and any(isinstance(v, str) and evidence["quote"] in v for v in ref["data"].values()):
                 self.events.append({"type": "source_quote", "source": ref["id"], "quote": evidence["quote"]})
+        note = answer.get("save_for_after_play")
+        if isinstance(note, str) and note.strip():
+            screen = next((e for e in reversed(self.events) if e["type"] == "game_screen"), None)
+            if screen and not (screen["data"].get("end") or screen["data"].get("event_kind") == "ending"):
+                self.restore({"type":"after_play_note", "channel":"private",
+                              "source":screen.get("id"), "text":note.strip()})
         expectation = answer.get("expectation")
         if isinstance(expectation, str) and expectation.strip():
             self.restore({"type": "role_expectation", "viewpoint": self.viewpoint,
@@ -288,7 +298,7 @@ class GameReaction:
                 self.restore({"type": "player_speech", "text": text})
 
     def _waiting(self, frame):
-        if not self.wait_for or frame.get("end"):
+        if not self.wait_for or frame.get("end") or frame.get("event_kind") == "ending":
             return False
         if self.wait_for in (frame.get("event_kind"), frame.get("speaker_role"), frame.get("speaker")):
             return False
@@ -300,7 +310,7 @@ class GameReaction:
         """execute returns the newly observed result. Actions remain available while waiting; endings always reopen the floor."""
         self.observe(frame)
         roles = "floor 只决定此刻说或听。另行决定下次何时再考虑发言：wait_for 可以填某个 speaker_role、speaker 或 event_kind 的原值，也可留空表示下一画面再定。两种 floor 都可自由搭配。"
-        task = ("此刻可以继续听看（floor=listen），也可以对观众说话（floor=speak）。已经想好要说什么就填 say，按原话说；想先斟酌再决定才填 speech_draft。两个字段只选一个。"
+        task = ("此刻可以继续听看（floor=listen），也可以对观众说话（floor=speak）。已经想好要说什么就填 say，按原话说；想先斟酌再决定才填 speech_draft。两个字段只选一个。想留到这次游玩结束再考虑的感想，可以写入私人的 save_for_after_play，也可以留空。到结局会看到自己留的便签，提不提随你。"
                 "scene_context 分列前一段的主观想法或口播、已经执行的操作、当前场景的观察。旧场景的姿态或打算是否延续，以当前证据为准。current_screen_position 指向眼前这一页，last_acknowledged_screen_position 是上次决定或继续等待时已经看过的页。comparison 保留上次出声以来的经历供回想。你现在怎么玩、想不想说，都由你决定。"
                 "从所扮演角色的位置出发，此刻自己盼什么、怕什么或直觉如何，有就可记在 expectation，也可留空。猜错也可以，之后再随经历改变。想说出口还是留在心里由你决定，期待和猜测本身无须查证。若草稿把某个具体细节说成了剧情事实，把相应断言列入 plot_claims 以回查原文；没有则留空。"
                 "心里还在琢磨的部分可以记在 guess，留在心里即可。仅在想让观众听见逐字引语时，在口播对应位置写 [[画面id|原文片段]]。仅作依据的原文放在独立 evidence 字段，那里不会被念出。" + roles + "若产生猜想可填 guess；"

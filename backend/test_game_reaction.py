@@ -176,6 +176,15 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(history[ctx["last_acknowledged_screen_position"]]["data"]["line"], "I accept")
         self.assertIsNone(ctx["comparison"]["last_audience_position"])
 
+    def test_optional_ending_note_survives_restore_and_never_auto_speaks(self):
+        g = GameReaction(lambda _: {"floor":"listen","save_for_after_play":"A hunch about doors."})
+        g.step({"line":"Open?"}, [], None, self.fail)
+        self.assertNotIn("A hunch about doors.", json.dumps(g.decision_context()))
+        g = GameReaction(lambda _: {"floor":"listen"}, g.events)
+        g.step({"end":"Home"}, [], None, self.fail)
+        note, = g.decision_context()["after_play_notes"]
+        self.assertEqual((note["text"], note["source"], note["channel"]), ("A hunch about doors.", 0, "private"))
+
     def test_current_observation_has_one_copy_and_undelivered_text_stays_in_audit(self):
         g = GameReaction(lambda _: {})
         g.observe({"chapter":"bridge","line":"The lantern goes out."})
