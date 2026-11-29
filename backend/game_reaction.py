@@ -59,13 +59,21 @@ class GameReaction:
     def observe(self, frame):
         self.restore({"type": "game_screen", "id": len(self.events), "data": frame})
 
+    def speech_context(self):
+        """Confirmed events since the last audible remark, alongside that exact remark."""
+        last = next((i for i in range(len(self.events) - 1, -1, -1)
+                     if self.events[i]["type"] == "player_speech"), -1)
+        changes = [e for e in self.events[last + 1:] if e["type"] in ("game_screen", "action")]
+        return {"last_audience_line": self.events[last]["text"] if last >= 0 else None,
+                "new_game_events": changes}
+
     def _ask(self, task, **payload):
         return self.infer(
             "你在玩游戏。game_screen 是已显示的游戏内容；speaker_role 区分玩家角色、其他角色和旁白。"
             "viewpoint 是你正在扮演的角色；player 的台词是你在剧情内的台词。scene_dialogue 说给同场的 addressees，audience 只说给观众，private 只在心里。旁白、按钮和不明听众的信息单列。"
             "thought 是你的猜想，重复说过不会让它成为剧情事实。action 记录实际提交的操作。"
             "人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
-            json.dumps(dict(viewpoint=self.viewpoint, history=self.events, **payload), ensure_ascii=False)
+            json.dumps(dict(viewpoint=self.viewpoint, history=self.events, comparison=self.speech_context(), **payload), ensure_ascii=False)
         )
 
     def _remember(self, answer):
@@ -97,6 +105,17 @@ class GameReaction:
                     text = speech.get('text')
             if not isinstance(text, str):
                 raise ValueError("speech must be text")
+            claims = decision.get("plot_claims")
+            if claims:
+                review = self._ask(
+                    "只核对草稿里被当作剧情事实的具体断言。逐项对照游戏原文（含已生效对白），"
+                    "确认原文真的支持该断言；自己的口播和猜想不能作证。主观感受、玩笑和联想无须举证。"
+                    "成立则返回 {\"keep\":true}；否则自己重说或沉默，返回 {\"say\":\"...\"}。",
+                    draft=text, plot_claims=claims)
+                if review.get("keep") is not True:
+                    text = review.get("say")
+                    if not isinstance(text, str):
+                        raise ValueError("fact review must retain or replace the draft")
             # Explicit quotations are resolved from visible receipts, never from deliberation.
             def quote(match):
                 source = int(match[1])
@@ -121,6 +140,8 @@ class GameReaction:
         self.observe(frame)
         roles = "listen 时可选填 wait_for 为想等的 speaker_role 或 event_kind，空值表示下一画面再定。"
         task = ("先决定此刻是继续听看（floor=listen）还是现在就开口（floor=speak，say 只填写你此刻真的想让观众听见的原话）。"
+                "先看 comparison：对照新增的游戏内容和你刚说给观众的原话，自行决定有没有新的反应。"
+                "联想、玩笑和感受都可以说。若草稿把某个具体细节说成了剧情事实，把相应断言列入 plot_claims 以回查原文；没有则留空。"
                 "心里还在琢磨的部分可以记在 guess，留在心里即可。直接引用游戏角色原话时用 [[画面id|原文片段]]。" + roles + "若产生猜想可填 guess；"
                 "引用画面可填 evidence={id,quote}。均可留空。")
         if options:

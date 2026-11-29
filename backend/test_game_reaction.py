@@ -117,3 +117,24 @@ class ReactionTests(unittest.TestCase):
             else:
                 self.assertNotIn("line", receipt)
                 self.assertNotIn("addressees", receipt)
+
+    def test_pre_speech_comparison_and_selective_check(self):
+        import json
+        requests = []
+        answers = iter([{"floor":"speak","say":"Maybe a pilot."},
+                        {"floor":"listen"},
+                        {"floor":"speak","say":"The pilot left.","plot_claims":["The pilot left."]},
+                        {"say":"Someone left."}])
+        def infer(prompt):
+            requests.append(json.loads(prompt.splitlines()[-1]))
+            return next(answers)
+        session = GameReaction(infer)
+        spoken = []
+        for line in ("Hello", "A footstep", "A door closes"):
+            session.step({"line":line}, [], None, spoken.append)
+        comparison = requests[2]["comparison"]
+        self.assertEqual(comparison["last_audience_line"], "Maybe a pilot.")
+        self.assertEqual([e["data"]["line"] for e in comparison["new_game_events"]],
+                         ["A footstep", "A door closes"])
+        self.assertEqual(requests[3]["draft"], "The pilot left.")
+        self.assertEqual(spoken, ["Maybe a pilot.","Someone left."])
