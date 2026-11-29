@@ -97,6 +97,27 @@ class GameReaction:
                                      ("game_screen", "action")],
         }
 
+    def claim_sources(self, claims):
+        """Attach the observed scene to each explicit source a claim relies on."""
+        cited = set()
+        for claim in claims if isinstance(claims, list) else ():
+            if not isinstance(claim, dict):
+                continue
+            evidence = claim.get("evidence")
+            for ref in (claim.get("source"), evidence.get("id") if isinstance(evidence, dict) else None):
+                if type(ref) is int:
+                    cited.add(ref)
+        result = []
+        scene = None
+        for event in self.events:
+            if event["type"] == "game_screen":
+                frame = event["data"]
+                scene = frame.get("scene_id") or frame.get("chapter") or scene
+            if event.get("id") in cited and (event["type"] == "game_screen" or
+                    (event["type"] == "action" and event.get("kind") == "dialogue")):
+                result.append({"observed_in":scene, "receipt":event})
+        return result
+
     def _ask(self, task, **payload):
         return self.infer(
             "你在玩游戏。game_screen 是已显示的游戏内容；speaker_role 区分玩家角色、其他角色和旁白。"
@@ -157,9 +178,9 @@ class GameReaction:
             if claims:
                 review = self._ask(
                     "只核对草稿里被当作剧情事实的具体断言。逐项对照游戏原文（含已生效对白），"
-                    "确认原文真的支持该断言；自己的口播和猜想不能作证。只改说成事实而缺乏支持的部分，保留作为个人期待、猜测、玩笑和感受的表达。"
+                    "把口播放回此刻的语境：引用能证明当时看见的事；若把两个场景里的事物当成同一个，另看两者之间的联系有无依据。可以自然地联想和猜测。自己的口播和猜想不能作证。只改说成事实而缺乏支持的部分，保留作为个人期待、猜测、玩笑和感受的表达。"
                     "成立则返回 {\"keep\":true}；否则自己重说或沉默，返回 {\"say\":\"...\"}。",
-                    draft=text, plot_claims=claims)
+                    draft=text, plot_claims=claims, claim_sources=self.claim_sources(claims))
                 if review.get("keep") is not True:
                     text = review.get("say")
                     if not isinstance(text, str):

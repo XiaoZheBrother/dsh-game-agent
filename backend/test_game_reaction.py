@@ -216,6 +216,15 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual([e["data"]["line"] for e in panel["current_observations"]], ["You arrive."])
         self.assertEqual(spoken, ["We arrived."])
 
+    def test_claim_source_keeps_its_scene_and_excludes_private_associations(self):
+        g = GameReaction(lambda _: {})
+        g.observe({"scene_id":"station","line":"A red bag."})
+        g.restore({"id":1,"type":"thought","text":"Maybe it is hers."})
+        g.observe({"scene_id":"lobby","line":"A traveler puts down a bag."})
+        sources = g.claim_sources([{"source":1},{"evidence":{"id":0}},{"source":0}])
+        self.assertEqual([(s["observed_in"],s["receipt"]["id"]) for s in sources], [("station",0)])
+        self.assertEqual(g.scene_context()["scene"], "lobby")
+
     def test_editor_reads_the_playable_line_with_evidence_separate(self):
         seen, spoken = [], []
         def infer(prompt):
