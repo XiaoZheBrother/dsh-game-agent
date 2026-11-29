@@ -64,7 +64,7 @@ def first_listen(url, ff, film, event, persona, recording, index, actor=None):
         label(f"录像时间 {t:.2f} 秒。游戏窗口中的名字和对白来自剧情；旁边的形象和下方的解说字幕属于大肥鱼。")
         attach(t, ["-frames:v", "1", "-vf", "scale=768:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-"], "frame")
     label(f"同一录像的混音，{start:.2f} 至 {at+duration:.2f} 秒。游戏原声来自游戏录音；"
-          f"从 {at:.2f} 秒起，说给观众听的解说是你（大肥鱼）上次试玩时说的话，用你的合成声线配音。")
+          f"从 {at:.2f} 秒起，说给观众听的解说来自大肥鱼本次试玩的发言录音。")
     attach(start, ["-t", str(at-start+duration), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "-"], "mix")
     audio = ["-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "-"]
     label("分轨 A：同一时段游戏引擎录下的原声。")
@@ -81,7 +81,7 @@ def first_listen(url, ff, film, event, persona, recording, index, actor=None):
         instruction = ("你是记录游戏录像的视听工具。第一至四张图按播放顺序排列，随后是混音、"
                        "游戏原声和大肥鱼配音独轨。根据实际可辨的声音和画面，用几句普通中文记录"
                        "画面在配音期间的变化、配音的语速停顿与重音、游戏里可听见的声音。"
-                       "分辨不清可留空。不要代替玩家决定去留。")
+                       "逐字台词已单独记录，此处只需记录能听辨的表现，无需转写任何台词。分辨不清可说明。不要代替玩家决定去留。")
     payload = {"messages": [{"role": "system", "content": instruction}, {"role":"user","content":parts}],
                **({} if actor else {"response_format": {"type": "json_object"}}), "temperature": .35, "seed": 17,
                "max_tokens": 1100, "chat_template_kwargs": {"enable_thinking": False}}
