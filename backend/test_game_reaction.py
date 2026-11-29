@@ -1,5 +1,5 @@
 import unittest
-from game_reaction import GameReaction
+from game_reaction import ChoiceResult, GameReaction
 
 
 class ReactionTests(unittest.TestCase):
@@ -94,3 +94,26 @@ class ReactionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             session.step({"line": "Next"}, [], None, spoken.append)
         self.assertEqual(spoken, ["Here goes."])
+
+    def test_choice_receipt_after_execution_reaches_next_decision(self):
+        for result in (ChoiceResult({"end": "done"}, "dialogue", "pilot", ("navigator",), "Stay"),
+                       ChoiceResult({"end": "done"}, "action")):
+            prompts = []
+            answers = iter([{"floor":"speak", "say":"Maybe.", "action":"OK"}, {"floor":"listen"}])
+            def infer(prompt):
+                prompts.append(prompt)
+                return next(answers)
+            session = GameReaction(infer)
+            session.step({}, ["OK", "Leave"], lambda _: result, lambda _: None)
+            receipt = next(e for e in session.events if e["type"] == "action")
+            self.assertEqual(receipt["source"], 0)
+            self.assertNotIn('"kind": "dialogue"', prompts[0])
+            self.assertIn('"channel": "audience"', prompts[1])
+            self.assertEqual(receipt["kind"], result.kind)
+            if result.kind == "dialogue":
+                self.assertEqual((receipt["speaker"],receipt["addressees"],receipt["line"]),
+                                 ("pilot", ["navigator"], "Stay"))
+                self.assertIn('"line": "Stay"', prompts[1])
+            else:
+                self.assertNotIn("line", receipt)
+                self.assertNotIn("addressees", receipt)

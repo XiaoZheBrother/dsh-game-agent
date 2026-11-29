@@ -1,7 +1,29 @@
 """Ground commentary in visible game events. The adapter labels each speaker's role."""
 from copy import deepcopy
+from dataclasses import dataclass
 import json
 import re
+
+
+@dataclass(frozen=True)
+class ChoiceResult:
+    """Adapter-confirmed transition. Supply dialogue from the game, never from commentary."""
+    frame: dict
+    kind: str
+    speaker: str = ""
+    addressees: tuple = ()
+    line: str = ""
+
+    def receipt(self, choice, origin):
+        event = {"type": "action", "value": choice, "source": origin, "kind": self.kind}
+        if self.kind == "dialogue":
+            if not self.speaker or not self.line:
+                raise ValueError("confirmed dialogue requires speaker and original line")
+            event.update(channel="scene_dialogue", speaker=self.speaker,
+                         addressees=list(self.addressees), line=self.line)
+        elif self.kind not in ("action", "unknown"):
+            raise ValueError("unsupported choice kind")
+        return event
 
 
 class GameReaction:
@@ -84,6 +106,10 @@ class GameReaction:
                         data = event["data"]
                         if any(literal in (data.get(key) or "") for key in ("line", "epilogue", "end")):
                             return literal
+                for event in self.events:
+                    if (event["type"] == "action" and event.get("kind") == "dialogue"
+                            and event.get("id") == source and literal in event["line"]):
+                        return literal
                 raise ValueError("speech quotation missing from cited screen")
             text = re.sub(r"\[\[(\d+)\|([^\]\n]+)\]\]", quote, text)
             if text.strip():
@@ -98,6 +124,7 @@ class GameReaction:
                 "心里还在琢磨的部分可以记在 guess，留在心里即可。直接引用游戏角色原话时用 [[画面id|原文片段]]。" + roles + "若产生猜想可填 guess；"
                 "引用画面可填 evidence={id,quote}。均可留空。")
         if options:
+            origin = self.events[-1]["id"]
             decision = self._ask("选出要提交的 action（按钮原文）。操作和是否发言分别决定。"+task,
                                  available=list(options))
             action = decision.get("action")
@@ -106,8 +133,13 @@ class GameReaction:
             if action not in options:
                 raise ValueError("action is not available")
             self._deliver(decision, on_speech)
-            frame = execute(action)
-            self.events.append({"type": "action", "value": action})
+            result = execute(action)
+            if isinstance(result, ChoiceResult):
+                frame = result.frame
+                self.events.append(dict(result.receipt(action, origin), id=len(self.events)))
+            else:
+                frame = result
+                self.events.append({"type": "action", "value": action, "kind": "unknown", "source": origin})
             self.observe(frame)
             if frame.get("options"):
                 return
