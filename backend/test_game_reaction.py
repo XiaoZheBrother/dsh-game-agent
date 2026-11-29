@@ -157,3 +157,18 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(spoken, ["Here we go"])
         self.assertIsNone(session.wait_for)
         self.assertEqual(len([e for e in session.events if e["type"]=="continued_wait"]), 2)
+
+    def test_role_expectation_is_private_recallable_and_not_a_fact_source(self):
+        plans = iter([{"floor":"listen","expectation":"I hope they wait."},
+                      {"floor":"speak","say":"Maybe they waited.","plot_claims":[]},
+                      {"floor":"speak","say":"[[0|I hope they wait.]]"}])
+        session = GameReaction(lambda _: next(plans), viewpoint="traveler")
+        spoken = []
+        session.step({"line":"Departures"}, [], None, spoken.append)
+        restored = GameReaction(session.infer, session.events, viewpoint="traveler")
+        expectation = next(e for e in restored.events if e["type"]=="role_expectation")
+        self.assertEqual((expectation["channel"], expectation["viewpoint"]), ("private","traveler"))
+        restored.step({"line":"The platform"}, [], None, spoken.append)
+        with self.assertRaises(ValueError):
+            restored.step({"line":"The station"}, [], None, spoken.append)
+        self.assertEqual(spoken, ["Maybe they waited."])

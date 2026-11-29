@@ -40,7 +40,7 @@ class GameReaction:
         event = deepcopy(event)
         if event["type"] == "player_speech":
             event["channel"] = "audience"
-        elif event["type"] == "thought":
+        elif event["type"] in ("thought", "role_expectation"):
             event["channel"] = "private"
         elif event["type"] == "floor":
             self.wait_for = event.get("wait_for")
@@ -85,6 +85,10 @@ class GameReaction:
                         and e["id"] == evidence.get("id")), None)
             if ref and any(isinstance(v, str) and evidence["quote"] in v for v in ref["data"].values()):
                 self.events.append({"type": "source_quote", "source": ref["id"], "quote": evidence["quote"]})
+        expectation = answer.get("expectation")
+        if isinstance(expectation, str) and expectation.strip():
+            self.restore({"type": "role_expectation", "viewpoint": self.viewpoint,
+                          "text": expectation.strip()})
         if answer.get("guess"):
             self.restore({"type": "thought", "status": "unconfirmed", "text": str(answer["guess"])})
 
@@ -111,7 +115,7 @@ class GameReaction:
             if claims:
                 review = self._ask(
                     "只核对草稿里被当作剧情事实的具体断言。逐项对照游戏原文（含已生效对白），"
-                    "确认原文真的支持该断言；自己的口播和猜想不能作证。主观感受、玩笑和联想无须举证。"
+                    "确认原文真的支持该断言；自己的口播和猜想不能作证。只改说成事实而缺乏支持的部分，保留作为个人期待、猜测、玩笑和感受的表达。"
                     "成立则返回 {\"keep\":true}；否则自己重说或沉默，返回 {\"say\":\"...\"}。",
                     draft=text, plot_claims=claims)
                 if review.get("keep") is not True:
@@ -152,7 +156,7 @@ class GameReaction:
         roles = "floor 只决定此刻说或听。另行决定下次何时再考虑发言：wait_for 可以填某个 speaker_role、speaker 或 event_kind 的原值，也可留空表示下一画面再定。两种 floor 都可自由搭配。"
         task = ("先决定此刻是继续听看（floor=listen）还是现在就开口（floor=speak，say 只填写你此刻真的想让观众听见的原话）。"
                 "先看 comparison：对照新增的游戏内容和你刚说给观众的原话，自行决定有没有新的反应。"
-                "联想、玩笑和感受都可以说。若草稿把某个具体细节说成了剧情事实，把相应断言列入 plot_claims 以回查原文；没有则留空。"
+                "从所扮演角色的位置出发，此刻自己盼什么、怕什么或直觉如何，有就可记在 expectation，也可留空。猜错也可以，之后再随经历改变。想说出口还是留在心里由你决定，期待和猜测本身无须查证。若草稿把某个具体细节说成了剧情事实，把相应断言列入 plot_claims 以回查原文；没有则留空。"
                 "心里还在琢磨的部分可以记在 guess，留在心里即可。直接引用游戏角色原话时用 [[画面id|原文片段]]。" + roles + "若产生猜想可填 guess；"
                 "引用画面可填 evidence={id,quote}。均可留空。")
         if options:
