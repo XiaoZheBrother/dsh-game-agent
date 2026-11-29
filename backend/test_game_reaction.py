@@ -24,7 +24,7 @@ class ReactionTests(unittest.TestCase):
         session.step({"line":"next"}, [], None, speech.append)
         self.assertEqual(speech, ["It's empty."])
         self.assertFalse(any(e["type"]=="source_quote" for e in session.events))
-        self.assertIn({"type":"thought","status":"unconfirmed","text":"someone is hiding"}, session.events)
+        self.assertIn({"type":"thought","channel":"private","status":"unconfirmed","text":"someone is hiding"}, session.events)
 
     def test_wait_interrupted_by_ending_and_exact_quote(self):
         plans = iter([{"floor":"listen","wait_for":"other"}, {"floor":"listen","evidence":{"id":0,"quote":"closed"}}])
@@ -68,3 +68,29 @@ class ReactionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             session.step({"line":"Bye"}, [], None, spoken.append)
         self.assertEqual(spoken, ["Wait a second."])
+
+    def test_shared_viewpoint_and_separate_listeners_survive_restore(self):
+        old = [{"type":"player_speech","text":"Hello"},
+               {"type":"game_screen","id":1,"data":{"speaker_role":"player","line":"Hello"}}]
+        session = GameReaction(lambda _: {"floor":"listen"}, old, viewpoint="captain")
+        session.observe({"speaker_role":"player", "line_channel":"scene_dialogue",
+                         "addressees":["crew"], "line":"Hello", "options":["Leave"]})
+        session.observe({"speaker_role":"player", "line_channel":"private",
+                         "addressees":["crew"], "line":"I wonder"})
+        self.assertEqual(session.events[0]["channel"], "audience")
+        self.assertEqual(session.events[1]["data"]["line_channel"], "unknown")
+        self.assertEqual(session.events[2]["data"]["addressees"], ["crew"])
+        self.assertEqual(session.events[3]["data"]["addressees"], [])
+        self.assertNotIn("line_channel", old[1]["data"])
+
+    def test_structured_audience_speech_and_exact_button(self):
+        answer = {"floor": {"value": "speak"}, "action": {"value": "Answer"},
+                  "speech": {"channel": "audience", "text": "Here goes."}}
+        session = GameReaction(lambda _: answer)
+        spoken = []
+        session.step({"line": "Ready?"}, ["Answer"], lambda _: {"options": ["Next"]}, spoken.append)
+        self.assertEqual(spoken, ["Here goes."])
+        answer["speech"]["channel"] = "private"
+        with self.assertRaises(ValueError):
+            session.step({"line": "Next"}, [], None, spoken.append)
+        self.assertEqual(spoken, ["Here goes."])

@@ -5,21 +5,45 @@ import re
 
 
 class GameReaction:
-    def __init__(self, infer, history=()):
+    def __init__(self, infer, history=(), *, viewpoint=None):
         self.infer = infer
-        self.events = deepcopy(list(history))
+        self.events = []
+        self.viewpoint = viewpoint
+        for event in history:
+            self.restore(event)
         self.wait_for = None
 
+    def restore(self, event):
+        """Enrich existing records without guessing who heard historic lines."""
+        event = deepcopy(event)
+        if event["type"] == "player_speech":
+            event["channel"] = "audience"
+        elif event["type"] == "thought":
+            event["channel"] = "private"
+        elif event["type"] == "game_screen":
+            self._label_screen(event["data"])
+        self.events.append(event)
+
+    @staticmethod
+    def _label_screen(frame):
+        # Hearing belongs to the utterance, not to its speaker or to a menu option.
+        role = frame.get("speaker_role")
+        frame.setdefault("line_channel", "narration" if role == "narrator" else
+                         "interface" if role == "interface" else "unknown")
+        frame.setdefault("addressees", [])
+        if frame["line_channel"] != "scene_dialogue":
+            frame["addressees"] = []
+
     def observe(self, frame):
-        self.events.append({"type": "game_screen", "id": len(self.events), "data": deepcopy(frame)})
+        self.restore({"type": "game_screen", "id": len(self.events), "data": frame})
 
     def _ask(self, task, **payload):
         return self.infer(
             "你在玩游戏。game_screen 是已显示的游戏内容；speaker_role 区分玩家角色、其他角色和旁白。"
-            "游戏里的角色能听见游戏内的台词；player_speech 是你对观众说过的话。"
+            "viewpoint 是你正在扮演的角色；player 的台词是你在剧情内的台词。scene_dialogue 说给同场的 addressees，audience 只说给观众，private 只在心里。旁白、按钮和不明听众的信息单列。"
             "thought 是你的猜想，重复说过不会让它成为剧情事实。action 记录实际提交的操作。"
             "人物说法只证明人物这么说过。仅返回 JSON。\n" + task + "\n" +
-            json.dumps(dict(history=self.events, **payload), ensure_ascii=False)
+            json.dumps(dict(viewpoint=self.viewpoint, history=self.events, **payload), ensure_ascii=False)
         )
 
     def _remember(self, answer):
@@ -30,7 +54,7 @@ class GameReaction:
             if ref and any(isinstance(v, str) and evidence["quote"] in v for v in ref["data"].values()):
                 self.events.append({"type": "source_quote", "source": ref["id"], "quote": evidence["quote"]})
         if answer.get("guess"):
-            self.events.append({"type": "thought", "status": "unconfirmed", "text": str(answer["guess"])})
+            self.restore({"type": "thought", "status": "unconfirmed", "text": str(answer["guess"])})
 
     def _deliver(self, decision, on_speech):
         self._remember(decision)
@@ -45,6 +69,10 @@ class GameReaction:
         self.events.append({"type": "floor", "value": floor, "wait_for": self.wait_for})
         if floor == "speak":
             text = decision.get("say", decision.get("player_speech"))
+            if text is None and isinstance(decision.get('speech'), dict):
+                speech = decision['speech']
+                if speech.get('channel') == 'audience':
+                    text = speech.get('text')
             if not isinstance(text, str):
                 raise ValueError("speech must be text")
             # Explicit quotations are resolved from visible receipts, never from deliberation.
@@ -60,7 +88,7 @@ class GameReaction:
             text = re.sub(r"\[\[(\d+)\|([^\]\n]+)\]\]", quote, text)
             if text.strip():
                 on_speech(text)
-                self.events.append({"type": "player_speech", "text": text})
+                self.restore({"type": "player_speech", "text": text})
 
     def step(self, frame, options, execute, on_speech):
         """execute returns the newly observed result. Choices and endings always interrupt waiting."""
@@ -73,6 +101,8 @@ class GameReaction:
             decision = self._ask("选出要提交的 action（按钮原文）。操作和是否发言分别决定。"+task,
                                  available=list(options))
             action = decision.get("action")
+            if isinstance(action, dict):
+                action = action.get('value')
             if action not in options:
                 raise ValueError("action is not available")
             self._deliver(decision, on_speech)
