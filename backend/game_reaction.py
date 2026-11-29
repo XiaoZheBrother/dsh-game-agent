@@ -136,7 +136,22 @@ class GameReaction:
                             and event.get("id") == source and literal in event["line"]):
                         return literal
                 raise ValueError("speech quotation missing from cited screen")
-            text = re.sub(r"\[\[(\d+)\|([^\]\n]+)\]\]", quote, text)
+            pattern = r"\[\[(\d+)\|([^\]\n]+)\]\]"
+            try:
+                text = re.sub(pattern, quote, text)
+            except ValueError:
+                self.events.append({"type":"quote_rejected", "draft":text})
+                revision = self._ask(
+                    "刚才的直接引语未通过逐字核对，尚未说出口。自行决定重新表达或保持沉默。"
+                    "返回 {\"say\":\"自己的新说法\"} 或 {\"say\":\"\"}。如果仍直接引用，沿用逐字引用格式。",
+                    rejected_draft=text)
+                replacement = revision.get("say")
+                try:
+                    text = re.sub(pattern, quote, replacement) if isinstance(replacement, str) else ""
+                except ValueError:
+                    self.events.append({"type":"quote_rejected", "draft":replacement})
+                    text = ""
+                self.events.append({"type":"quote_resolution", "spoken":bool(text.strip())})
             if text.strip():
                 on_speech(text)
                 self.restore({"type": "player_speech", "text": text})

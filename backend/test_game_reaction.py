@@ -55,8 +55,8 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(speech, ["Hello!"])
         self.assertEqual(len(calls), 1)
         session.infer = lambda _: {"floor":"speak","say":"[[0|secret]]"}
-        with self.assertRaises(ValueError):
-            session.step({"line":"new"}, [], None, speech.append)
+        session.step({"line":"new"}, [], None, speech.append)
+        self.assertFalse(session.events[-1]["spoken"])
         self.assertEqual(speech, ["Hello!"])
 
     def test_public_field_alias_is_audible_and_thought_alone_is_never_spoken(self):
@@ -161,7 +161,7 @@ class ReactionTests(unittest.TestCase):
     def test_role_expectation_is_private_recallable_and_not_a_fact_source(self):
         plans = iter([{"floor":"listen","expectation":"I hope they wait."},
                       {"floor":"speak","say":"Maybe they waited.","plot_claims":[]},
-                      {"floor":"speak","say":"[[0|I hope they wait.]]"}])
+                      {"floor":"speak","say":"[[0|I hope they wait.]]"}, {"say":""}])
         session = GameReaction(lambda _: next(plans), viewpoint="traveler")
         spoken = []
         session.step({"line":"Departures"}, [], None, spoken.append)
@@ -169,6 +169,19 @@ class ReactionTests(unittest.TestCase):
         expectation = next(e for e in restored.events if e["type"]=="role_expectation")
         self.assertEqual((expectation["channel"], expectation["viewpoint"]), ("private","traveler"))
         restored.step({"line":"The platform"}, [], None, spoken.append)
-        with self.assertRaises(ValueError):
-            restored.step({"line":"The station"}, [], None, spoken.append)
+        restored.step({"line":"The station"}, [], None, spoken.append)
         self.assertEqual(spoken, ["Maybe they waited."])
+
+
+    def test_bad_quote_can_be_rephrased_without_reselecting_action(self):
+        answers = iter([{"floor":"speak","action":"Go","say":"[[0|「Hello」]]"},
+                        {"say":"They greeted me."}])
+        session = GameReaction(lambda _:next(answers))
+        actions, spoken = [], []
+        def execute(value):
+            actions.append(value)
+            return {"options":["Next"]}
+        session.step({"line":"Hello"}, ["Go"], execute, spoken.append)
+        self.assertEqual(actions, ["Go"])
+        self.assertEqual(spoken, ["They greeted me."])
+        self.assertTrue(any(e["type"]=="quote_rejected" for e in session.events))
