@@ -83,9 +83,22 @@ class GameReaction:
         elif event["type"] == "floor":
             self.wait_for = event.get("wait_for")
             self.wait_intent = event.get("wait_intent")
+            # Older checkpoints did not distinguish a known selector from free prose.
+            # Let the player reconsider an unknown value on the next frame.
+            if (self.wait_for and event.get("wait_mode") != "selector"
+                    and not self._known_wait_selector(self.wait_for)):
+                self.wait_intent = self.wait_intent or self.wait_for
+                self.wait_for = None
         elif event["type"] == "game_screen":
             self._label_screen(event["data"])
         self.events.append(event)
+
+    def _known_wait_selector(self, value):
+        if value in {"other", "player", "narrator", "interface", "dialogue", "choice", "ending"}:
+            return True
+        return any(e["type"] == "game_screen" and value in
+                   (e["data"].get("speaker"), e["data"].get("speaker_role"), e["data"].get("event_kind"))
+                   for e in self.events)
 
     @staticmethod
     def _label_screen(frame):
@@ -229,14 +242,11 @@ class GameReaction:
         if self.wait_for and "floor" not in decision:
             # The optional-action interface also accepts a player's own wording.
             # Only identifiers observed in the game can be exact event subscriptions.
-            selectors = {"other", "player", "narrator", "interface", "dialogue", "choice", "ending"}
-            for event in self.events:
-                if event["type"] == "game_screen":
-                    selectors.update(event["data"].get(k) for k in ("speaker", "speaker_role", "event_kind"))
-            if self.wait_for not in selectors:
+            if not self._known_wait_selector(self.wait_for):
                 self.wait_intent = self.wait_intent or self.wait_for
                 self.wait_for = None
         self.events.append({"type": "floor", "value": floor, "wait_for": self.wait_for,
+                            **({"wait_mode":"selector"} if self.wait_for else {}),
                             **({"wait_intent":self.wait_intent} if self.wait_intent else {})})
         if floor == "speak":
             text = decision.get("say", decision.get("player_speech"))

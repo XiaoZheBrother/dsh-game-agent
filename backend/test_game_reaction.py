@@ -35,6 +35,15 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(json.loads(prompts[0].splitlines()[-1])["wait_intent"],
                          "when someone notices the photo")
 
+    def test_restore_legacy_wait_prose_keeps_receipt_and_reopens_floor(self):
+        history = [{"type":"game_screen","id":0,"data":{"speaker":"clerk","line":"Hello"}},
+                   {"type":"floor","value":"listen","wait_for":"when the owner identifies the photo"}]
+        requests = []
+        g = GameReaction(lambda q: requests.append(q) or {}, history)
+        self.assertEqual(g.events[-1], history[-1])
+        g.step({"speaker":"clerk","line":"My photo!"}, [], None, self.fail)
+        self.assertEqual(json.loads(requests[0].splitlines()[-1])["wait_intent"], history[-1]["wait_for"])
+
     def test_wait_for_other_then_decide_after_observing(self):
         prompts = []
         responses = iter([
