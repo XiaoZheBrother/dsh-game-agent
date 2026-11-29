@@ -83,21 +83,38 @@ def first_listen(url, ff, film, event, persona, recording, index, actor=None):
                    "\n看画面并听完整混音和分轨后，自己决定整段保留（keep）还是在某处收口（stop）。"
                    "请用 JSON 返回 decision、endpoint、reason。收口时 endpoint 为原话中唯一对应的连续尾词；"
                    "保留时 endpoint 为空。reason 写下你的真实取舍。")
+    def perceive(instruction, attachments, structured=False):
+        payload = {"messages": [{"role": "system", "content": instruction},
+                                {"role": "user", "content": attachments}],
+                   **({"response_format": {"type": "json_object"}} if structured else {}),
+                   "temperature": .35, "seed": 17, "max_tokens": 1100,
+                   "chat_template_kwargs": {"enable_thinking": False}}
+        req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=180) as response:
+            choice = json.load(response)["choices"][0]
+        return choice
+
     if actor:
-        instruction = ("你是记录游戏录像的视听工具。第一至四张图按播放顺序排列，随后是混音、"
-                       "游戏原声和大肥鱼配音独轨。根据实际可辨的声音和画面，用几句普通中文记录"
-                       "画面在配音期间的变化、配音的语速停顿与重音、游戏里可听见的声音。"
-                       "逐字台词已单独记录，此处只需记录能听辨的表现，无需转写任何台词。分辨不清可说明。不要代替玩家决定去留。")
-    payload = {"messages": [{"role": "system", "content": instruction}, {"role":"user","content":parts}],
-               **({} if actor else {"response_format": {"type": "json_object"}}), "temperature": .35, "seed": 17,
-               "max_tokens": 1100, "chat_template_kwargs": {"enable_thinking": False}}
-    req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=180) as response:
-        choice = json.load(response)["choices"][0]
-    if actor and choice["finish_reason"] != "stop":
-        raise ValueError("Incomplete audiovisual observation")
-    observation = choice["message"]["content"]
+        observations = {}
+        requests = {
+            "frame": "只看这些画面，记录画面发生了什么变化。",
+            "game_audio": "听这段游戏原声，简述实际听到的声音，分辨不清可以说明。",
+            "own_voice": "听这段大肥鱼解说独轨，简述可辨的语速、重音、停顿。",
+            "mix": "听这段成片混音，描述解说和背景音是否听得清、有无相互遮盖。",
+        }
+        for kind, request in requests.items():
+            selected = [item for item, provenance in zip(parts, evidence)
+                        if provenance.get("kind") == kind]
+            choice = perceive(request + "无需转写台词或评价取舍。", selected)
+            note = choice["message"]["content"].strip()
+            if choice["finish_reason"] != "stop" or not note or note in {"空", "无"}:
+                raise ValueError(f"Incomplete audiovisual observation for {kind}")
+            observations[kind] = note
+        observation = json.dumps(observations, ensure_ascii=False)
+    else:
+        choice = perceive(instruction, parts, structured=True)
+        observation = choice["message"]["content"]
     final = observation
     if actor:
         if not observation.strip() or observation.strip() in {"空", "无"}:
