@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 import urllib.request
 
+from game_observation import review_sources
+
 
 def read(path):
     return path.read_text(encoding="utf-8-sig")
@@ -28,7 +30,7 @@ def experience(records, source):
     events, i = matches[0]
     past = events[:i]
     frame = next(e for e in reversed(past) if e["type"] == "game_screen")
-    return {"scene": frame["data"], "scene_event": frame["id"],
+    return {"source_events": review_sources(events, i), "scene": frame["data"], "scene_event": frame["id"],
             "viewpoint": next((e["viewpoint"] for e in reversed(past)
                                if e.get("viewpoint")), None),
             "last_in_game_player_line": next((e for e in reversed(past)
@@ -78,7 +80,7 @@ def first_listen(url, ff, film, event, persona, recording, index, actor=None):
     label("分轨 B：大肥鱼刚才说给观众听的本人解说。")
     attach(0, ["-t", str(duration), *audio], "own_voice", recording/f"say{index}.wav")
     episode = json.dumps(event["experience"], ensure_ascii=False)
-    instruction = (persona + "\n你正在回听自己的游戏录像。本轮所有输入来自录像工具，现场没有搭档发言。"
+    instruction = (persona + "\n你正在回听自己的游戏录像。本轮附件来自录像工具，观众来信以带来源的消息回执为准。"
                    "游戏经历及你自己的发言回执在此：" + episode +
                    "\n看画面并听完整混音和分轨后，自己决定整段保留（keep）还是在某处收口（stop）。"
                    "请用 JSON 返回 decision、endpoint、reason。收口时 endpoint 为原话中唯一对应的连续尾词；"
