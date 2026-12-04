@@ -76,3 +76,16 @@ class DshGameActor:
                 request = (prompt + "\n刚才的返回未被执行，也未对观众播出。请按本步骤所需字段仅返回一个 JSON 对象。"
                            "\n上次返回：" + json.dumps(raw, ensure_ascii=False))
         raise ValueError("DSH returned no structured game decision after retry")
+
+
+class TerraGameActor(DshGameActor):
+    """Use one read-only Codex thread for a match, including checkpoint recovery."""
+    def __init__(self, directory, match_key, checkpoint):
+        from terra_task_session import TerraTask
+        self.task = TerraTask(directory, match_key, checkpoint)
+
+    def ask(self, prompt):
+        return self.task.decide(prompt, [])
+
+    def close(self):
+        self.task.close()

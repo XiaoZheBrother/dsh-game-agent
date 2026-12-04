@@ -8,6 +8,12 @@ A DeepSeek Harness (DSH) game-agent plugin for tool-based actions, viewer comman
 
 [Agent 快速接入 / Agent quickstart](docs/agent-guide.md) · [文档索引 / llms.txt](llms.txt) · [发行版本 / Releases](https://github.com/XiaoZheBrother/dsh-game-agent/releases)
 
+## 本版更新 · v0.1.0-alpha.5
+
+可以让角色在同一个 Terra 会话中持续玩一局红警战役。她能看战场、跟随部队、编组行动、批量生产、选择主要生产设施，并对照新兵出现的位置核实结果。每步的选择、回执与想对观众说的话保存在本局目录。
+
+手动运行 `python backend/ra2_campaign.py --help` 查看参数。先将配套直播插件安装到同一 profile，连接修改版红警网页的控制频道，再指定当前任务简报、角色文件和本局独立输出目录。攻略查阅由 `--guide` 启用。每局必须使用独立目录，同一频道只运行一个控制器。
+
 ## 什么时候选这个插件？ / Choose a plugin
 
 | 你的任务 / Task | 选择的插件 / Plugin |
@@ -34,7 +40,7 @@ A DeepSeek Harness (DSH) game-agent plugin for tool-based actions, viewer comman
 
 把游戏操作做成 Agent 可选择的工具：观察、生产、移动、进攻、占领、部署、镜头与选址。观众指令优先于自主决策，聊天只进入回复队列；回复语音和游戏执行分开处理。决策记录、经验采用、结果证据与复盘保存在独立 SQLite 中。
 
-当前为 **0.1.0-alpha.4 开发预览**，源码已公开，尚未切换生产。当前适配器仅支持项目使用的修改版红警 2 网页接口，不是任意原版 exe 控制器。
+当前为 **0.1.0-alpha.5 开发预览**，源码已公开，尚未切换生产。当前适配器仅支持项目使用的修改版红警 2 网页接口，不是任意原版 exe 控制器。
 
 ## 游戏直播效果
 
@@ -50,7 +56,7 @@ A DeepSeek Harness (DSH) game-agent plugin for tool-based actions, viewer comman
 
 ## 依赖和配置
 
-需要匹配依赖声明的 `dsh-live-studio`（当前配套 0.2.0-alpha.3）和它的 Python 依赖，以及 Node.js、带 `ra2ctl.mts` 的游戏控制技能目录。先安装并验证对应游戏适配器。包内 adapters/ra2 提供固定上游版本的补丁和构建步骤；需要另行构建客户端并导入自己的游戏资源。
+需要匹配依赖声明的 `dsh-live-studio`（当前配套 0.2.0-alpha.5）和它的 Python 依赖，以及 Node.js、带 `ra2ctl.mts` 的游戏控制技能目录。先安装并验证对应游戏适配器。包内 adapters/ra2 提供固定上游版本的补丁和构建步骤；需要另行构建客户端并导入自己的游戏资源。
 
 沿用直播插件的 home、persona、python、jingyuUrl、room、credential、ledger 配置，另设：
 
