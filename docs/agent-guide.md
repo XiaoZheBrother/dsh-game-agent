@@ -13,9 +13,9 @@ A DeepSeek Harness (DSH) game-agent plugin for tool-based actions, viewer comman
 
 ## 适用范围与安装
 
-当前 0.1.0-alpha.4 开发预览，适配修改版红警 2 / 尤里的复仇网页接口。不是原版 EXE 自动控制器，也没有通用游戏视觉驱动。游戏资产自行准备。
+当前开发预览适配修改版红警 2 / 尤里的复仇网页接口。原版 EXE 暂不支持，游戏资产自行准备。
 
-需要 Node.js 22.19+、Python 3.11+、DSH，以及 `dsh-live-studio` 0.2.0-alpha.3 配套公共组件。依赖范围以 [package.json](../package.json) 为准。分别下载对应仓库 Release 的 tgz，或分别在源码目录执行 `npm pack`，按顺序安装：
+需要 Node.js 22.19+、Python 3.11+、DSH 和配套的 `dsh-live-studio`。依赖范围以 [package.json](../package.json) 为准。分别下载对应仓库 Release 的 tgz，或分别在源码目录执行 `npm pack`，按顺序安装。
 
 ```powershell
 $env:DSH_HOME = 'D:/my-agent-data'
@@ -52,8 +52,57 @@ Invoke-RestMethod 'http://127.0.0.1:3098/api/game/records'
 
 服务身份返回节选：`{"name":"dsh-game-agent"}`。状态字段依当前版本为准；该身份只说明服务存在，不代表频道已连接、对局已开始或行动已完成。写接口具有同源与令牌校验，应通过控制台操作，不绕过校验。
 
+## 五角色协作
+
+在 `main` 源码目录运行下例。准备好上面的配套依赖、已登录的 Codex CLI 和已连接的游戏客户端。将示例路径、频道、任务简报与模型名换成本机实际值。独立运行时保持控制台的自主操作关闭。
+
+```powershell
+python backend/ra2_campaign.py --skill "D:/my-ra2/.agents/skills/ra2-battle-control" --channel trial --persona "D:/my-agent/SOUL.md" --brief "当前关卡显示的任务目标" --output "D:/my-games/team-001" --live-backend "D:/plugins/dsh-live-studio/backend" --crew --model "<操作模型>" --strategy-model "<参谋模型>"
+```
+
+两个模型参数都要填，允许填同一个模型。开局后用输出目录的 `game-roles.json` 核对五个分工，用 `crew-threads.json` 核对各自的会话。五路请求会共享账号额度，只有前线和基地能向同一个执行器提交游戏操作。换新局要换输出目录。
+
+角色可以自行决定是否设置条件反应。触发后仍需核对本局的现场信息和操作权限，是否生效要查原生回执。启用观众经验需要配套工作台已保存该游戏的建议。留言保留出处，采纳者可以对照实际尝试和结果复核。
+
+## 控制台、战役和遭遇战
+
+源码中的 `backend/ra2_campaign.py` 可独立控制**已连接的一局**。使用配置好的 Codex CLI、实战目录和真实游戏简报，不与直播控制台同时占用同一频道。下例使用本地配套插件，已连接的频道为 `trial`。运行前将路径及简报换成自己的。
+
+```powershell
+python backend/ra2_campaign.py --skill "D:/my-ra2/.agents/skills/ra2-battle-control" --channel trial --persona "D:/my-agent/SOUL.md" --brief "当前关卡显示的任务目标" --output "D:/my-games/match-001" --live-backend "D:/plugins/dsh-live-studio/backend" --guide
+```
+
+遭遇战用同一命令，把入口换成 `backend/ra2_skirmish.py` 并去掉 `--brief`。控制台、战役和遭遇战共用实时控制器。每局独用一个输出目录，恢复时保持原频道、对局标识和模式。传入 `--experience` 可与控制台共用经验库。
+
+用 `python backend/game_entry.py` 查看当前控制器摘要。需要固定本机版本时，把结果中的 `engine` 和 `digest` 写到 `<home>/dsh-game-agent/realtime.json`，用 `--viewer-home` 指定同一目录。可选字段有 `ocr`、`experience` 和 `models`。配置模型时同时填写 `front`、`base`、`intel`、`strategy`、`speaker`。运行 `python backend/game_entry.py --home <home>` 可单独核对摘要。升级时核对新包后更新摘要，重启游戏服务。版本不匹配会停止接管。
+
+- 默认沿用配套游戏会话的模型，也可以用 `--model` 指定本局模型。单模型下，游戏、查攻略和复盘复用一个会话。去掉 `--guide` 可关闭网页搜索。
+- 双模型可在上面的命令后加 `--model <快速模型> --strategy-model <全局模型>`，请改用本机可用的模型名。整局复用一个操作会话和一个只读参谋会话。操作会话负责操控、选择是否说话和复盘。参谋在后台看局势，回答操作方的提问，启用攻略后按需查询。参谋不能直接下指令。两路模型都会消耗额度，只影响这一局。
+- 在双模型参数后加 `--crew` 启用五个分工。前线控制移动对象和镜头，基地管理设施与生产，情报只读地图，参谋负责全局判断，解说自主决定是否说话并在局后复盘。每个分工独立复用自己的会话，共享本局观察和回执。并发请求可能增加用量和等待时间。
+- 基地、情报和解说默认沿用本局快速模型。如多路请求经常同时等待，开新局时可分别指定 `--base-model`、`--intel-model`、`--commentary-model` 对照测试。续局时保留原有分工与会话，运行中不会自行更换模型。
+- 多人协作时每轮交一个完整 JSON。各角色的观察有帧号和时效，发给队友的计划与操作回执分开记录。跨职责的混合指令会整组退回，只有一个执行器串行提交。恢复时校验 `crew-threads.json`、`crew-cycles.jsonl` 和操作日志，保留各自尚未读到的回执。遇到缺失的归属记录或未知回执，先查原局，不能重发试错。
+- 其他游戏可用 `game_crew.Roles` 声明分工，提供 `owner(request)` 验证完整指令及嵌套操作，用可选的 `project(role, packet, sample)` 筛选各自需要的观察，再用 `assemble` 接到同一个 `Runtime`。示例在 `backend/ra2_crew.py`。选择何时做什么留给角色，适配器负责权限和数据。
+- `--strategy-interval` 控制两次自动分析的最小间隔，默认 30 秒。`--strategy-ttl` 默认 90 秒，从观察时刻起算，必须大于前者。过期和跨局建议不再注入。续接要沿用本局的模型分工和搜索权限。可从 `strategy.jsonl` 核对分析返回时间，从 `inputs.jsonl` 核对建议有无进入操作方的输入。收到建议不代表采纳。
+- 参谋在两次分析之间最多暂存 64 个对象最后一次可见的记录。已离开视野的对象标为 `recentlySeen`，带来源步骤和游戏时钟，沿用上述有效期。新游戏适配器可给 `Advisor` 传入 `evidence(state)`，返回以稳定对象 ID 为键的精简记录，值为 `None` 时撤回旧观察。
+- 接其他游戏时，复用 `backend/game_advisor.py` 的 `Advisor`，传给 `game_loop.Loop`。适配器提供玩家可见的状态，将需要及时补充的事件类型放入 `interrupts`。模型支持时会在同一轮判断中补充现场变化，命令仍通过原有的单个执行器预检并等待回执。游戏速度由各自的游戏设置管理。
+- 对连续上报相同对象 ID 的事件，可将类型放入 `continuous_signals`。本轮已经报告过的同一组对象继续变化时会合并记录，出现新对象或新细节时再补充。常规观察和原始事件仍完整保留。
+- `--sample-ms` 控制战场状态采样间隔，默认 300 毫秒。独立线程约每 480 毫秒截屏，模型按需取图。当前接口不提供战中滚动提示。打开 `--ocr` 可在后台识别屏幕上方的文字，保留原图、置信度和采集时间。识别可能出错，必要时对照原图。需在同一 Python 环境安装 `rapidocr-onnxruntime`、`numpy` 和 `Pillow`。
+- `progress` 提供实际移动进展、停留及上一轮耗时。角色可自选阶段目标、单步操作、按事件等待，或用 `route` 一次交出多个路点。后一段要等现场确认上一段抵达才会提交，角色随时可以取消未发出的步骤。程序不替角色选择目标、方向或时机。
+- 双模型模式下，主动要求 `look(settle=true)` 时，下一轮优先读到转镜确认帧或更新的现场。最多等三个采样间隔且不超过一秒，紧急变化可打断。观察和动作队列继续运行。其他游戏可用工具适配器的 `observe_result(request)` 声明需要同步观察的即时请求，`break_observation` 列出可打断等待的事件。
+- `--memory` 可传只读的旧对局 JSON。语音异步生成在输出目录，`--no-voice` 只保留文字。录像和播放由单独的采集端负责。对局输出包含画面、发言和历史信息，请保存在私人目录。
+- 支持同轮先提交动作或先说话。普通单条 JSON 仍有效。流式首行要求本轮 step 编号，且只含一种内容，后续断开也按原回执处理。普通转镜在相机命令提交后即可继续，确实需要画面停稳时可传 `settle:true`。
+- 新采集端用 `backend/game-playback.cjs` 的 `createPlayer(root, device)` 轮询同一场次，设备解码后复查场景和回执。对象已离开视野不代表已消灭。旧句会进入 `speechReview`，由角色决定保留、改说或略过。`--scene-fresh-ms` 默认为 12000，适用于现场描述，角色也可逐句指定 `validForMs`。回顾用 `speechMode: "reflection"`，可见性要求仍然生效。
+- 查 `解说轨迹.jsonl` 可以区分想说、合成、待播与暂缓。仅 `播报回执.jsonl` 中的 played 表示音频播完。用 `game_timeline.CutTimeline.track` 将已播原话映射到画面时钟，保留实际播出时间。剪掉的触发画面、未播的台词不会自动移到后面的镜头。
+- 一局一个目录。断开后，原对局仍可连接时可用同一参数恢复。按原始 ID 核对未决回执，不能把断线当成拒绝。恢复只回传旧回执，不重放旧命令。已结算的目录拒绝再开。
+- `指标.json` 区分观察间隔、模型耗时、决策间隔与原生命令回执。用 `choices.jsonl`、`dispatch.jsonl`、`native.jsonl` 和 `原生结算.json` 查具体证据。读取观察记录可用 `game_session_log.read_samples`，保留首次及续接分段。
+- 对照两局可运行 `python backend/game_latency.py "D:/my-games/match-001" "D:/my-games/match-002" --details`。按命令 ID 对照每轮第一条有游戏提交回执的即时操作，排除纯转镜、条件触发和未提交的尝试。分别查看取样到回执的现实秒数、发令前的游戏时钟差和新事件进入输入的等待时间。提交不保证行动达成目的，事件进入输入也不保证下一步因它而改变。
+- `actionClock.sampleToAckSec` 统计单轮反应，`ackSpacingSec` 按实际回执时间统计相邻两轮操作的间隔。并行时用 `controllers` 分开看每个操作方，避免混入情报与解说耗时。总表里的事件等待时间取最早收到该事件的操作方，分析具体分工时查看相应角色的 `events`。
+- `concurrentWaits` 统计所有操作方同时等待长请求的时间。仅在分析报告中把单次耗时至少 20 秒的请求标为长请求。这个口径不影响发令，也不能单凭重叠认定模型被限流。
+
+复用到其他游戏时，适配器负责提供带对局标识与时钟的 `Sample`，实现 `observe`、`diff`、`ready`、`execute`。有独立预检或批处理时，在 `execute_until` 的每次实际发送前复验剩余有效期，并用 `stop_writing` 阻止终局后的新操作。把游戏专有的动作、可见范围与预期验证交给 `Loop` 的工具及回调。通用调度器不指定玩法。
+
 ## 成功与经验边界
 
-指令被接收不等于游戏已执行，工具执行正确不等于战术成功，复盘写入不等于经验已验证。经验保留来源、反例与修订历史；与成长插件的数据库没有自动合并。此开发包尚未完成真实模型整局验收，既有截图不替代当前环境验收。
+指令被接收不等于游戏已执行，复盘写入也不代表经验已验证。经验保留来源、反例和修订历史，与成长插件的数据库分开。本地已做过单局战役实测。新环境仍需核对实际的客户端、频道和回执。
 
 直播素材地址：`http://127.0.0.1:3098/?view=stream&audio=direct&layout=game`。不要同时启动旧实验控制器。

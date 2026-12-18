@@ -8,6 +8,7 @@ DeepSeek Harness plugin documentation. Capabilities and installation limits are 
 
 - [README](https://raw.githubusercontent.com/XiaoZheBrother/dsh-game-agent/main/README.md): Chinese overview, capabilities, dependencies, screenshots, installation and limitations.
 - [Agent guide](https://raw.githubusercontent.com/XiaoZheBrother/dsh-game-agent/main/docs/agent-guide.md): Entry points, minimal configuration, tool parameters, results and completion checks.
+- [Multi-agent play](https://github.com/XiaoZheBrother/dsh-game-agent/blob/main/docs/agent-guide.md#五角色协作): Use the main branch with --crew, --model and --strategy-model. Five independent conversations share one game executor. The alpha.5 release predates crew mode.
 - [Package metadata](https://raw.githubusercontent.com/XiaoZheBrother/dsh-game-agent/main/package.json): Current source version and dependency declarations.
 - [Releases](https://github.com/XiaoZheBrother/dsh-game-agent/releases): Published packages; source and release capabilities may differ.
 - [Issues](https://github.com/XiaoZheBrother/dsh-game-agent/issues): Report reproducible problems.

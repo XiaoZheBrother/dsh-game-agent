@@ -40,11 +40,13 @@ class OpportunityTests(unittest.TestCase):
         self.assertEqual(self.o.state['oils']['oil']['status'],'pending')
         v['owned'].append({**v['entities'][1],'owner':0,'relation':'self'})
         self.o.update(v); self.assertEqual(self.o.state['oils']['oil']['status'],'captured')
-    def test_capture_rejects_tank_enemy_and_group(self):
+    def test_capture_rejects_tank_allies_and_multiple_actors(self):
         v=battlefield(); self.engineer(v)
         p=dict(method='act',params=dict(action='capture',unit='tank',target='oil'))
         with self.assertRaises(ValueError): guard_targets(p,v)
         p['params']['unit']='engineer'; v['entities'][1]['relation']='enemy'
+        guard_targets(p,v)
+        v['entities'][1]['relation']='ally'
         with self.assertRaises(ValueError): guard_targets(p,v)
         v['entities'][1]['relation']='neutral'; p['params']['units']=['engineer']
         with self.assertRaises(ValueError): guard_targets(p,v)

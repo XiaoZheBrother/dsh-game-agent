@@ -41,16 +41,28 @@ class GameExperience:
                 card=json.loads(raw[0])
         return dict(id=lesson,source=source,card=card)
 
-    def recall(self, game, tags, limit=3):
+    def recall(self, game, tags, limit=3, *, include_viewers=True):
         with closing(sqlite3.connect(self.database)) as db:
             rows=db.execute("""SELECT lesson,source,verdict,data FROM game_experience_versions
                 WHERE game=? ORDER BY rowid DESC""",(game,)).fetchall()
         found=[];seen=set()
+        viewers={}
+        if include_viewers and any(str(lesson).startswith('viewer-') for lesson,*_ in rows):
+            from pathlib import Path
+            from viewer_learning import read_lessons
+            path=Path(self.database).resolve()
+            if path.name=='character.sqlite3' and path.parent.name=='feiyu-runtime':
+                viewers={r['id']:r for r in read_lessons(game,home=path.parent.parent,cues=tags,limit=10000)}
         for lesson,source,verdict,raw in rows:
             if lesson in seen:continue
             seen.add(lesson)
             if verdict=='retire':continue
-            card=json.loads(raw)
+            if str(lesson).startswith('viewer-'):
+                vetted=viewers.get(lesson)
+                if not vetted or vetted['source']!=source:continue
+                card={**vetted['card'],'verdict':verdict,'trusted':False,'instruction':False}
+            else:
+                card=json.loads(raw)
             matches=sorted(set(card['tags']) & set(tags))
             if matches:
                 found.append(dict(id=lesson,source=source,card=card,matched=matches))
@@ -58,6 +70,11 @@ class GameExperience:
 
     def review(self, game, item, trials, decide, source):
         """Only an explicitly adopted revision can be reviewed against its own trials."""
+        if str(item['id']).startswith('viewer-'):
+            evidence=item['card'].get('evidence') or {}
+            if (not source.startswith('match-review:') or evidence.get('previous')!=item['source']
+                    or not evidence.get('actions')):
+                return None
         relevant=[t for t in trials if t['lessonSource']==item['source'] and t.get('expect')]
         if not relevant:
             return None

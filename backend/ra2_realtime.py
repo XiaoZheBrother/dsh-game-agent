@@ -1,0 +1,688 @@
+"""RA2 player-level driver. The observer never moves the camera or dispatches."""
+
+import base64
+import game_conditions
+import json
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from http.client import HTTPConnection, HTTPException
+from pathlib import Path
+
+from game_adapter import Ra2Adapter
+from game_context import receipt_summary, rows
+from game_placement import Placement
+from game_realtime import Sample, compact
+from game_world import SpatialHistory, xy
+import ra2_travel
+from ra2_building import building_interaction
+from terra_game_events import FACTORIES, factory_candidates, production_batch
+
+
+class Reader:
+    def __init__(self, port, channel):
+        self.http = HTTPConnection("127.0.0.1", port, timeout=4)
+        self.route = "/channels/" + channel + "/request"
+
+    def read(self, method, **params):
+        if method not in {"capabilities", "observe", "ui.status", "ui.screenshot", "commandStatus"}:
+            raise ValueError("Read-only connection")
+        # The local relay expires quiet keep-alive sockets while the model thinks.
+        # Only re-open a read connection. Never retry a command with an unknown outcome.
+        rid = str(uuid.uuid4())
+        for attempt in range(2):
+            try:
+                self.http.request(
+                    "POST",
+                    self.route,
+                    compact({"id": rid, "method": method, "params": params}).encode(),
+                    {"Content-Type": "application/json"},
+                )
+                reply = self.http.getresponse()
+                payload = reply.read()
+                break
+            except (OSError, HTTPException) as e:
+                self.http.close()
+                if attempt:
+                    raise ConnectionError(str(e)) from e
+        try:
+            data = json.loads(payload)
+        except ValueError as e:
+            self.http.close()
+            raise ConnectionError("invalid read response") from e
+        if not isinstance(data, dict) or "result" not in data and "error" not in data:
+            raise ConnectionError("missing read response")
+        if reply.status != 200 or "error" in data or data.get("id") != rid:
+            raise ConnectionError(str(data.get("error", f"invalid routing {reply.status}"))[:180])
+        return data["result"]
+
+    def image(self, page):
+        reply = self.read("ui.screenshot", expectedPageId=page)
+        if reply.get("pageId") != page:
+            raise ConnectionError("page changed during image capture")
+        url = reply["image"]["dataUrl"]
+        if not re.match("^data:image/(jpeg|png);base64,", url) or len(url) > 1048576:
+            raise ValueError("unexpected screenshot payload")
+        return base64.b64decode(url.split(",", 1)[1], validate=True)
+
+
+class Writer:
+    def __init__(self, root, skill, channel, port):
+        bridge = Path(__file__).resolve().parents[1] / "adapters/ra2/control-worker.mjs"
+        self.stopped = threading.Event()
+        self.guard = threading.Lock()
+        self.active_cancel = None
+        self.permit = (root / f".writer-{uuid.uuid4().hex}").resolve()
+        cmd = [
+            shutil.which("node"),
+            "--import",
+            "tsx",
+            str(bridge),
+            str(skill / "scripts"),
+            channel,
+            str(port),
+            str((root / "native.jsonl").resolve()),
+            str(self.permit),
+        ]
+        self.pipe = subprocess.Popen(
+            cmd,
+            cwd=skill,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf8",
+            bufsize=1,
+        )
+        self.lines = queue.Queue()
+        threading.Thread(target=self._drain, daemon=True).start()
+        try:
+            self.permit.touch(exist_ok=False)
+            if not self.get(20).get("ready"):
+                raise RuntimeError("control helper did not start")
+        except Exception:
+            self.close()
+            raise
+
+    def _drain(self):
+        try:
+            for line in self.pipe.stdout:
+                self.lines.put(line)
+        finally:
+            self.lines.put(None)
+
+    def get(self, timeout):
+        line = self.lines.get(timeout=timeout)
+        if not line:
+            raise ConnectionError("lost local control helper")
+        return json.loads(line)
+
+    def call(self, session, method, params, deadline_ms=None, *, still_current=None):
+        if self.stopped.is_set():
+            return {"status": "not-sent", "reason": "session finished"}
+        rid = str(uuid.uuid4())
+        with self.guard:
+            self.active_cancel = Path(str(self.permit) + "." + rid + ".cancel")
+        try:
+            # Check after registering the cancellation file to close the gap
+            # between the last Python preflight and the first native write.
+            if still_current is not None and not still_current():
+                return {"status": "not-sent", "reason": "request withdrawn"}
+            self.pipe.stdin.write(
+                compact(
+                    {
+                        "id": rid,
+                        "session": session,
+                        "method": method,
+                        "params": params,
+                        "deadline": deadline_ms,
+                    }
+                )
+                + "\n"
+            )
+            self.pipe.stdin.flush()
+            reply = self.get(120)
+            if reply.get("id") != rid:
+                raise ConnectionError("command reply ID mismatch")
+            return reply["result"]
+        except BaseException:
+            self.stop_writing()
+            raise
+        finally:
+            with self.guard:
+                cancel = self.active_cancel
+                self.active_cancel = None
+                cancel.unlink(missing_ok=True)
+
+    def withdraw_current(self):
+        # Commands already submitted keep their receipts. This unique marker
+        # can never cancel the next job, even while the current one settles.
+        with self.guard:
+            if self.active_cancel is not None:
+                try:
+                    self.active_cancel.touch(exist_ok=True)
+                except OSError:
+                    self.stop_writing()
+                    raise
+
+    def stop_writing(self):
+        # The helper also checks this private per-process permit between batch items,
+        # including while Python is waiting for the preceding operation's receipt.
+        self.stopped.set()
+        try:
+            self.permit.unlink(missing_ok=True)
+        except OSError:
+            if self.pipe.poll() is None:
+                self.pipe.kill()
+
+    def close(self):
+        self.stop_writing()
+        try:
+            self.pipe.stdin.close()
+            self.pipe.wait(4)
+        except (subprocess.TimeoutExpired, OSError):
+            self.pipe.kill()
+            self.pipe.wait(4)
+        finally:
+            self.pipe.stdout.close()
+
+
+def indexes(view):
+    return tuple({str(o["id"]): o for o in rows(view.get(key))} for key in ("owned", "entities"))
+
+
+def active_products(view):
+    return {p["type"] for p in view.get("production", []) if p["total"] > 0 and p["progress"] == p["total"]}
+
+
+def nearby_facilities(previous, current, tick):
+    """Report the first observed cell and distances, including ambiguous origins.
+
+    Reinforcements, captures and production all change the roster. A nearby
+    factory alone cannot establish either production or a successful switch.
+    """
+    origins = {uid: obj for uid, obj in current.items() if obj.get("type") in FACTORIES and obj.get("cell")}
+    for uid in sorted(current.keys() - previous.keys()):
+        obj = current[uid]
+        if not obj.get("cell") or obj.get("kind") not in ("vehicle", "infantry", "ship"):
+            continue
+        distances = {
+            key: max(abs(a - b) for a, b in zip(xy(obj), xy(source)))
+            for key, source in origins.items()
+            if FACTORIES[source["type"]] == obj["kind"]
+        }
+        if distances:
+            yield {
+                "unit": uid,
+                "type": obj["type"],
+                "cell": obj["cell"],
+                "frame": tick,
+                "candidateDistances": distances,
+            }
+
+
+def changes(a, b):
+    x, pre = indexes(a)
+    y, now = indexes(b)
+    for name, ids in [
+        ("damage", [i for i in x.keys() & y.keys() if y[i].get("health", 0) < x[i].get("health", 0)]),
+        ("roster-left", x.keys() - y.keys()),
+        ("joined", y.keys() - x.keys()),
+        ("contact", [i for i in now.keys() - pre.keys() if now[i]["owner"] != b["player"]]),
+        ("left-view", [i for i in pre.keys() - now.keys() if pre[i]["owner"] != b["player"]]),
+        ("production-ready", active_products(b) - active_products(a)),
+    ]:
+        if ids:
+            yield {"kind": name, "ids": sorted(ids)}
+    if b.get("supportPowers") != a.get("supportPowers"):
+        yield {"kind": "support-change"}
+    nearby = list(nearby_facilities(x, y, b["frame"]))
+    if nearby:
+        yield {"kind": "first-location", "units": nearby}
+
+
+def geometry(ids, view):
+    owned, _ = indexes(view)
+    pts = [owned[str(i)]["cell"] for i in ids if str(i) in owned]
+    if not pts:
+        return None
+    mid = {k: sum(x[k] for x in pts) / len(pts) for k in ("x", "y")}
+    return min(pts, key=lambda x: sum((x[k] - mid[k]) ** 2 for k in mid))
+
+
+def denoise(view):
+    """Keep local coordinates, health, all field values. No clip at 160 units."""
+    return {
+        k: (
+            [{key: v for key, v in row.items() if key not in ("position", "screen")} for row in rows(v)]
+            if k in ("entities", "owned", "sidebar")
+            else v
+        )
+        for k, v in view.items()
+    }
+
+
+def snapshot(view):
+    """Stable keyed view for reversible log patches."""
+    state = denoise(view)
+    for field in ("entities", "owned"):
+        state[field] = {str(o["id"]): o for o in state.get(field, [])}
+    return state
+
+
+def display(view, previous=None):
+    """Repeat commandable IDs; send changes to other dimensions of state."""
+    owned, visible = indexes(view)
+    result = {
+        "frame": view["frame"],
+        "cash": view["cash"],
+        "player": view["player"],
+        "viewport": view["viewport"],
+        "production": view.get("production", []),
+    }
+    # Owned includes units outside the view; the last flag signals visibility.
+    result["mine"] = [
+        [k, o["type"], *xy(o), o.get("health"), o.get("mission"), int(k in visible)]
+        for k, o in owned.items()
+    ]
+    result["inViewOthers"] = [
+        [k, o["type"], o["owner"], o.get("relation", "unknown"), *xy(o)]
+        for k, o in visible.items()
+        if k not in owned
+    ]
+    for key in ("sidebar", "supportPowers", "targetingPower", "sidebarTab"):
+        if previous is None or previous.get(key) != view.get(key):
+            result[key] = view.get(key)
+    frontiers = view.get("exploration", {}).get("frontiers", [])
+    if previous is None or previous.get("exploration") != view.get("exploration"):
+        result["frontiers"] = [[c["x"], c["y"]] for c in frontiers]
+    return result
+
+
+def sanitize(method, params, actions):
+    """No actor-owned transport IDs or launcher methods, including nested orders."""
+    if not isinstance(params, dict):
+        raise TypeError("an object of parameters is required")
+    reserved = {"sessionId", "observedFrame", "commandId", "expectedSessionId", "replaceSession"}
+    if reserved.intersection(params):
+        raise ValueError("transport fields are managed by the driver")
+    p = dict(params)
+    if method in ("batch", "place-building"):
+        key = "orders" if method == "batch" else "afterOrders"
+        if method == "batch" or key in p:
+            series = p.get(key)
+            if not isinstance(series, list) or not 1 <= len(series) <= 32:
+                raise ValueError("native batch expects 1..32 orders")
+            p[key] = [sanitize("act", entry, actions) for entry in series]
+    can_map_click = p.get("action") == "capture" and "attack" in actions
+    if method in ("act", "order-group") and (
+        p.get("action") in ("exit-battle", None) or (p.get("action") not in actions and not can_map_click)
+    ):
+        raise ValueError("action not available in this match")
+    for k in ("target", "unit", "building"):
+        if k in p:
+            p[k] = str(p[k])
+    if "units" in p:
+        if not isinstance(p["units"], list):
+            raise ValueError("units must be an array")
+        p["units"] = [str(i) for i in p["units"]]
+    if "cell" in p:
+        c = p["cell"]
+        if isinstance(c, list) and len(c) == 2:
+            p["cell"] = {"x": c[0], "y": c[1]}
+    return p
+
+
+def validate_targets(view, method, params):
+    if method not in ("order-group", "act"):
+        return None
+    owned, visible = indexes(view)
+    action = params.get("action")
+    if action == "camera":
+        return None
+    ids = params.get("units") or ([params["unit"]] if params.get("unit") else [])
+    missing = [i for i in ids if i not in owned or i not in visible]
+    if missing:
+        return {"status": "not-sent", "reason": "members not visible and owned", "missing": missing}
+    if params.get("target") and params["target"] not in visible:
+        return {"status": "not-sent", "reason": "target no longer visible", "target": params["target"]}
+
+
+class Ra2:
+    travel = staticmethod(ra2_travel.travel)
+    positions = staticmethod(ra2_travel.positions)
+    distance_to = staticmethod(ra2_travel.distance_to)
+
+    @staticmethod
+    def arrival_condition(movement, rule):
+        if rule.keys() & {"units", "arrived", "radius"}:
+            raise ValueError("conflicting previous arrival conditions")
+        return dict(rule, units=list(movement.members), arrived=movement.destination,
+                    radius=movement.tolerance)
+
+    def __init__(self, root, skill, channel, port, log, expected_session=None, *, adapter=None):
+        self.root, self.log = root, log
+        if adapter is not None and (adapter.channel != channel or adapter.skill != skill.resolve()
+                                    or adapter.claim.closed):
+            raise RuntimeError("Game channel ownership changed")
+        self.owns_adapter = adapter is None
+        self.adapter = adapter if adapter is not None else Ra2Adapter(skill, channel)
+        self.sensor, self.check, self.optics = [Reader(port, channel) for _ in range(3)]
+        self.timeline = SpatialHistory()
+        try:
+            self.writer = Writer(root, skill, channel, port)
+        except BaseException:
+            if self.owns_adapter:
+                self.adapter.claim.close()
+            raise
+        self.page = self.session = None
+        self.expected_session = expected_session
+        self.actions = set()
+        self.laststatus = 0
+        self.latest = None
+        self.garrisoned = set()
+        self.stopped = False
+
+    def stop_writing(self):
+        self.stopped = True
+        self.writer.stop_writing()
+
+    def withdraw_current(self):
+        self.writer.withdraw_current()
+
+    def _write(self, session, method, params, remaining_ms):
+        if getattr(self, "stopped", False):
+            return {"status": "not-sent", "reason": "session finished"}
+        if remaining_ms is None:
+            return self.writer.call(session, method, params)
+        remaining = remaining_ms()
+        if remaining is not None and remaining <= 0:
+            return {"status": "not-sent", "reason": "expired"}
+
+        def current():
+            left = remaining_ms()
+            return left is None or left > 0
+
+        return self.writer.call(session, method, params,
+                                deadline_ms=None if remaining is None else time.time()*1000+remaining,
+                                still_current=current)
+
+    def close(self):
+        try:
+            self.writer.close()
+        finally:
+            for c in (self.sensor, self.check, self.optics):
+                c.http.close()
+            if self.owns_adapter:
+                self.adapter.claim.close()
+
+    def observe(self):
+        start = time.monotonic()
+        if start - self.laststatus >= 1 or not self.session:
+            status = self.sensor.read("ui.status")
+            if self.page and status["pageId"] != self.page:
+                raise RuntimeError("game page changed")
+            self.page = status["pageId"]
+            runtime = status.get("runtime") or {}
+            outcome = runtime.get("battleResult")
+            expected = self.session or self.expected_session
+            if (outcome and expected and outcome.get("sessionId") == expected
+                    and outcome.get("source") == "native-game-loop"
+                    and outcome.get("outcome") in {"victory","defeat"}
+                    and not (runtime.get("battlefield") or {}).get("ready")):
+                self.session = expected
+                frame = max(outcome["frame"], self.latest.tick if self.latest else 0)
+                return Sample(expected, frame, {"terminal": outcome})
+            if not (runtime.get("battlefield") or {}).get("ready"):
+                if expected:
+                    raise ConnectionError("awaiting native result")
+                return None
+            self.laststatus = start
+        if not self.actions:
+            caps = self.sensor.read("capabilities")
+            self.actions = set(caps["actions"]) - {"exit-battle"}
+        raw = self.sensor.read("observe")
+        world = denoise(raw)
+        if not world.get("sessionId") or world.get("perspective") != "viewport":
+            raise ValueError("require full native session and player perspective")
+        if self.expected_session and self.expected_session != world["sessionId"]:
+            raise RuntimeError("Battle differs from saved conversation")
+        self.session = self.session or world["sessionId"]
+        now = Sample(world["sessionId"], world["frame"], world)
+        self.log(
+            "timing", {"at": now.at, "frame": now.tick, "read_ms": round(1000 * (now.clock - start), 2)}
+        )
+        self.latest = now
+        return now
+
+    def diff(self, old, sample):
+        if sample.world.get("terminal"):
+            return [{"kind": "result", "outcome": sample.world["terminal"]["outcome"]}]
+        v = sample.world
+        self.timeline.add(sample.session, sample.tick, v["owned"], v["entities"])
+        # The immutable observation can be compressed after releasing the control lock.
+        if hasattr(self.log, "later"):
+            self.log.later(self.log.sample, sample)
+        else:
+            self.log.sample(sample)
+        if old is None:
+            return [{"kind": "start"}]
+        return list(changes(old.world, v))
+
+    @staticmethod
+    def facts(sample):
+        """Expose the same columns as display(), indexed by public roster ID only."""
+        view = sample.world
+        mine, visible = indexes(view)
+        return {
+            "cash": view.get("cash"),
+            "frame": sample.tick,
+            "mine": {i: dict(type=u.get("type"), health=u.get("health"), mission=u.get("mission"),
+                             visible=i in visible, **(u.get("cell") or {})) for i,u in mine.items()},
+            "seen": {i: dict(type=u.get("type"), owner=u.get("owner"), relation=None if u.get("relation") in ("unknown", "") else u.get("relation"),
+                             **(u.get("cell") or {})) for i,u in visible.items() if i not in mine},
+        }
+
+    @staticmethod
+    def validate_condition(rule):
+        game_conditions.validate_rule(rule)
+        allowed = {"event", "subject", "test", "afterMs", "product", "visible", "arrived", "radius", "units"}
+        if rule.keys() - allowed:
+            raise ValueError(f"unsupported conditions {sorted(rule.keys() - allowed)}")
+        if "product" in rule and (not isinstance(rule["product"], str) or not rule["product"].strip()):
+            raise ValueError("expected a product name")
+        for key in ("visible", "units"):
+            if key in rule:
+                ids = rule[key]
+                if not isinstance(ids, list) or not ids or not all(
+                    (isinstance(uid, str) and uid.strip()) or type(uid) is int for uid in ids
+                ):
+                    raise ValueError("expected non-empty IDs for " + key)
+        if "arrived" in rule:
+            point = rule["arrived"]
+            if not isinstance(point, dict) or ra2_travel.cell(point) != point or not rule.get("units"):
+                raise ValueError("arrival requires a position and members")
+            radius = rule.get("radius", 0)
+            if type(radius) not in (int, float) or not 0 <= radius < float("inf"):
+                raise ValueError("invalid arrival radius")
+        elif rule.keys() & {"radius", "units"}:
+            raise ValueError("arrival modifiers require a destination")
+
+    def ready(self, rule, latest):
+        self.validate_condition(rule)
+        if "test" in rule and not game_conditions.matches(rule["test"], self.facts(latest)):
+            return False
+        v = latest.world
+        if rule.get("product") and rule["product"] not in active_products(v):
+            return False
+        own, visible = indexes(v)
+        if rule.get("visible") and not set(map(str, rule["visible"])).issubset(visible):
+            return False
+        if "arrived" in rule:
+            dest = rule["arrived"]
+            ids = list(map(str, rule["units"]))
+            if not ids or not all(
+                i in own
+                and max(abs(own[i]["cell"][k] - dest[k]) for k in ("x", "y"))
+                <= float(rule.get("radius", 0))
+                for i in ids
+            ):
+                return False
+        return True
+
+    def execute(self, request, origin, latest):
+        return self.execute_until(request, origin, latest, None)
+
+    def execute_until(self, request, origin, latest, remaining_ms):
+        focus = None
+        focusing = False
+        interactions = []
+        try:
+            method = request["method"]
+            if method not in {
+                "batch",
+                "order-group",
+                "act",
+                "look",
+                "place-building",
+                "check-placement",
+                "garrison",
+                "repair-bridge",
+                "evacuate",
+                "set-primary",
+                "camera-follow",
+            }:
+                raise ValueError("no such operation")
+            p = sanitize(method, request.get("params", {}), self.actions)
+            v = self.check.read("observe")
+            if v.get("sessionId") != origin.session or latest.session != origin.session:
+                return {"status": "not-sent", "reason": "foreign session"}
+            if v.get("frame", -1) < latest.tick:
+                return {
+                    "status": "not-sent",
+                    "reason": "stale preflight observation",
+                    "checkedFrame": v.get("frame"),
+                }
+            if request.get("when") and not self.ready(
+                request["when"], Sample(origin.session, v["frame"], v)
+            ):
+                return {"status": "not-sent", "reason": "condition no longer holds"}
+            own, visible = indexes(v)
+            if method in ("act", "order-group", "batch"):
+                orders = p["orders"] if method == "batch" else [p]
+                for i, order in enumerate(orders):
+                    if order.get("action") == "capture":
+                        click = building_interaction(order, origin.world, v, self.actions)
+                        interactions.append(dict(click, action="capture", requestedOrder=i + 1))
+                        if method == "batch":
+                            orders[i] = click
+                        else:
+                            method, p = "act", click
+            if method == "check-placement":
+                findings = Placement(None).check(v, p["type"], p["cells"])
+                return {"status": "observed", "checks": findings["events"], "note": findings["status"]}
+            if method == "look" and "x" in p and "y" in p:
+                p = {"cell": {"x": p["x"], "y": p["y"]}, "settle": p.get("settle", False)}
+            if method == "camera-follow":
+                ids = p.get("units", [])
+                point = geometry(ids, v)
+                if not point:
+                    raise ValueError("no selected unit on roster")
+                method, p = "look", {"cell": point}
+            if method == "look" and not p.pop("settle", False):
+                # Standalone pan needs a real native receipt, not five seconds of
+                # motionless viewport. Targeted operations still preflight afresh.
+                # Internal camera preconditions (placement, set-primary) use look.
+                method = "pan"
+            if method == "set-primary":
+                k = p.get("building") or p.get("unit")
+                f = factory_candidates(v).get(k)
+                if not f:
+                    raise ValueError("facility is not in the owned list")
+                if k not in visible:
+                    focusing = True
+                    focus = self._write(origin.session, "look", {"cell": f["cell"]}, remaining_ms)
+                    focusing = False
+                    if focus["status"] != "confirmed":
+                        return focus
+                    v = self.check.read("observe")
+                    if (
+                        v.get("sessionId") != origin.session
+                        or k not in factory_candidates(v)
+                        or v.get("frame", -1) < max(latest.tick, focus.get("frame", 0))
+                    ):
+                        raise ValueError("facility changed")
+                    if request.get("when") and not self.ready(
+                        request["when"], Sample(origin.session, v["frame"], v)
+                    ):
+                        return {
+                            "status": "partial",
+                            "focus": focus,
+                            "operation": {"status": "not-sent", "reason": "condition no longer holds"},
+                            "checkedFrame": v["frame"],
+                        }
+                method, p = "act", {"action": "attack", "unit": k, "target": k}
+            if method == "evacuate":
+                k = p.get("building") or p.get("unit")
+                if k not in self.garrisoned or visible.get(k, {}).get("kind") != "building":
+                    raise ValueError("no matching garrison receipt")
+                method, p = "act", {"action": "deploy", "unit": k}
+            if method == "garrison":
+                ids = p.get("units") or [p.get("unit")]
+                if visible.get(p.get("target"), {}).get("kind") != "building" or any(
+                    own.get(k, {}).get("kind") != "infantry" for k in ids
+                ):
+                    raise ValueError("visible building and owned infantry required")
+                method, p = "order-group", {"action": "attack", "units": ids, "target": p["target"]}
+            if method == "repair-bridge":
+                if own.get(p["unit"], {}).get("type") not in ("ENGINEER", "SENGINEER", "YENGINEER") or (
+                    visible.get(p["target"], {}).get("type") != "CABHUT"
+                ):
+                    raise ValueError("engineer and visible bridge hut required")
+                method, p = "act", {"action": "attack", "unit": p["unit"], "target": p["target"]}
+            if method in ("act", "batch"):
+                method, p = production_batch(method, p)
+                if not method:
+                    raise ValueError(p["error"])
+            if method == "place-building" and "cell" in p and "cells" not in p:
+                p["cells"] = [p.pop("cell")]
+            if method == "place-building":
+                p["cells"] = [
+                    {"x": c[0], "y": c[1]} if isinstance(c, list) and len(c) == 2 else c for c in p["cells"]
+                ]
+            blocked = validate_targets(v, method, p)
+            if blocked:
+                if focus:
+                    return {
+                        "status": "partial",
+                        "focus": focus,
+                        "operation": blocked,
+                        "checkedFrame": v["frame"],
+                    }
+                return dict(**blocked, checkedFrame=v["frame"])
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError, ConnectionError) as exc:
+            return {
+                "status": "unknown" if focusing else ("partial" if focus else "not-sent"),
+                "reason": str(exc)[:240],
+                "focus": focus,
+            }
+        try:
+            result = self._write(origin.session, method, p, remaining_ms)
+        except (OSError, queue.Empty, KeyError, ValueError, TypeError, RuntimeError) as exc:
+            return {"status": "unknown", "focus": focus, "reason": str(exc)[:240]}
+        if focus:
+            result["focus"] = focus
+            if result["status"] in ("not-sent", "rejected"):
+                result.update(
+                    status="partial", operation={"status": result["status"], "reason": result.get("reason")}
+                )
+        if request["method"] == "garrison" and result.get("status") == "submitted":
+            self.garrisoned.add(p["target"])
+        if request["method"] == "set-primary":
+            result.update(verified=False, requestedFactory=k)
+        if interactions:
+            result = dict(result, verified=False, requestedInteractions=interactions)
+        return dict(receipt_summary(result), checkedFrame=v["frame"])

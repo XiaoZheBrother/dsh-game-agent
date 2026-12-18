@@ -6,14 +6,21 @@ import tempfile
 from pathlib import Path
 from game_director import validate_plan, UnsubmittedPlanError
 from game_tactics import guard_targets
+from ra2_building import building_interaction
+
+
+class StatusReadError(RuntimeError):
+    """A failed read can be repeated. Writes must never be retried here."""
 
 
 class Ra2Adapter:
+    realtime = True
     def __init__(self, skill, channel='1'):
         import re
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', channel):
             raise ValueError('Invalid channel')
         self.skill = Path(skill).resolve()
+        self.channel = channel
         from game_frames import GameFrames
         self.frames = GameFrames(channel)
         if not (self.skill/'scripts/ra2ctl.mts').is_file():
@@ -55,12 +62,18 @@ class Ra2Adapter:
         return rows[-1].get('result', rows[-1])
 
     def native_status(self):
+        # No fresh Node/tsx process per poll while waiting for a match.
+        from ra2_realtime import Reader
+        reader = Reader(15180,self.channel)
         try:
-            code,rows=self.call('ui.status',raw=True)
-        except (subprocess.TimeoutExpired, RuntimeError, json.JSONDecodeError, OSError) as exc:
-            raise RuntimeError('无法确认原生对局状态') from exc
-        if code or 'error' in rows[-1]: raise RuntimeError('无法确认原生对局状态')
-        return rows[-1].get('result',rows[-1])
+            status = reader.read('ui.status')
+            if not isinstance(status, dict):
+                raise ValueError('missing status')
+            return status
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+            raise StatusReadError('无法确认原生对局状态') from exc
+        finally:
+            reader.http.close()
 
     def next_battle(self, status, session, command_id):
         code,rows=self.call('ui.nextBattle',{'expectedPageId':status['pageId'],
@@ -68,7 +81,7 @@ class Ra2Adapter:
         if code or 'error' in rows[-1]: raise RuntimeError('下一局启动请求未确认')
         return rows[-1]
 
-    def execute(self, method, params, session):
+    def execute(self, method, params, session, *, origin=None):
         validate_plan({'method':method, 'params':params})
         latest = self.observe()
         try:
@@ -77,12 +90,28 @@ class Ra2Adapter:
             raise UnsubmittedPlanError('Target changed before submission; reobserve instead of replaying the old attack') from exc
         if latest.get('sessionId') != session:
             raise RuntimeError('对局已改变，未提交操作')
+        if origin is not None and origin.get('sessionId') != session:
+            raise UnsubmittedPlanError('Original observation belongs to a different session')
+        requested = []
+        def normalized(op):
+            if op.get('action') != 'capture':
+                return op
+            requested.append(dict(op))
+            return building_interaction(op, origin or latest, latest, {'capture','attack'})
+        try:
+            if method == 'act':
+                params = normalized(params)
+            elif method == 'batch':
+                params = dict(params, orders=[normalized(item) for item in params['orders']])
+        except ValueError as exc:
+            raise UnsubmittedPlanError(str(exc)) from exc
         try:
             code, rows = self.call(method, {**params, 'sessionId':session})
         except (subprocess.TimeoutExpired, RuntimeError, json.JSONDecodeError):
             return {'uncertain':True, 'status':'结果未知，不能重发'}
         uncertainty = any('unknown' in str(r).lower() or 'inspect commandstatus' in str(r).lower() for r in rows)
         return {'exitCode':code, 'events':rows, 'uncertain':uncertainty,
+                **({'requestedInteractions':requested, 'verified':False} if requested else {}),
                 'status':'已提交，效果以回读为准' if code==0 else '操作被拒绝或部分失败'}
 
     def frame(self):

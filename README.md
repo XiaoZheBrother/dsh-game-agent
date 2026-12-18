@@ -1,8 +1,10 @@
 # DSH 游戏 Agent · dsh-game-agent
 
-让大肥鱼或你的 Agent 玩红警、听观众指挥，也能边玩边解说。同一局可以沿用一个 Terra 会话。复盘时能查到她选了什么、游戏实际执行了什么、结果如何。
+让大肥鱼或你的 Agent 玩红警、听观众指挥，也能边玩边解说。可以单人玩，也可以让前线、基地、侦察、参谋和解说各自沿用一个会话。复盘时能查到她选了什么、实际执行了什么、结果如何。
 
-[下载 v0.1.0-alpha.5](https://github.com/XiaoZheBrother/dsh-game-agent/releases/tag/v0.1.0-alpha.5) · [游戏适配器](adapters/ra2/README.md) · [配置与控制台](docs/agent-guide.md) · [文档索引](llms.txt) · [授权与致谢](NOTICE.md)
+[五角色协作](docs/agent-guide.md#五角色协作) · [游戏适配器](adapters/ra2/README.md) · [配置与控制台](docs/agent-guide.md) · [文档索引](llms.txt) · [授权与致谢](NOTICE.md)
+
+**想试多 Agent 模式？** 使用 `main` 源码和 `--crew`。前线和基地分别下令，由同一个执行器检查并提交。侦察、参谋和解说可以同时工作。[旧安装包 v0.1.0-alpha.5](https://github.com/XiaoZheBrother/dsh-game-agent/releases/tag/v0.1.0-alpha.5) 不含这一模式。
 
 ![此前实测的尤里的复仇战场](docs/screenshots/ra2-match.jpg)
 
@@ -10,11 +12,11 @@
 
 ## 先启动一局
 
-1. 准备 DeepSeek Harness（DSH）、Node.js 22.19+、Python 3.11+。下载[配套直播工作室](https://github.com/XiaoZheBrother/dsh-live-studio/releases/tag/v0.2.0-alpha.5)与本插件，按顺序装到同一个 `DSH_HOME` 和 profile，装好[直播插件的 Python 依赖](https://github.com/XiaoZheBrother/dsh-live-studio#本地安装与配置)。
+1. 准备 DeepSeek Harness（DSH）、Node.js 22.19+、Python 3.11+。下载[配套直播工作室](https://github.com/XiaoZheBrother/dsh-live-studio/releases/tag/v0.2.0-alpha.5)，在本仓库源码目录运行 `npm pack`。把下面第二行的路径换成刚生成的包，两个插件装到同一个 `DSH_HOME` 和 profile，装好[直播插件的 Python 依赖](https://github.com/XiaoZheBrother/dsh-live-studio#本地安装与配置)。
 
    ```powershell
    dsh plugin --profile web add "C:/Downloads/dsh-live-studio-0.2.0-alpha.5.tgz"
-   dsh plugin --profile web add "C:/Downloads/dsh-game-agent-0.1.0-alpha.5.tgz"
+   dsh plugin --profile web add "<本地生成的游戏插件 tgz 绝对路径>"
    ```
 
 2. 按[适配器说明](adapters/ra2/README.md)构建网页客户端并导入自己的游戏资源。`gameSkill` 指向含 `scripts/ra2ctl.mts` 和 `node_modules/tsx` 的目录。

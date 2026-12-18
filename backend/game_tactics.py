@@ -4,6 +4,7 @@ import json
 import math
 import time
 from game_context import rows
+from ra2_building import building_interaction
 
 
 def orders(plan):
@@ -31,14 +32,7 @@ def guard_targets(plan, view):
     visible = {e['id']: e for e in rows(view.get('entities'))}
     for order in orders(plan):
         if order.get('action') == 'capture':
-            if view.get('exploration',{}).get('source') != 'native-local-shroud':
-                raise ValueError('Capture adapter not loaded; refresh the game before using this action')
-            target = visible.get(order.get('target'))
-            unit = visible.get(order.get('unit'))
-            if order.get('units') is not None or not unit or unit.get('owner') != view.get('player') or unit.get('kind') != 'infantry' or unit.get('type') not in ('ENGINEER','SENGINEER','YENGINEER'):
-                raise ValueError('Capture requires one visible owned engineer')
-            if not target or target.get('relation') != 'neutral' or target.get('type') != 'CAOILD' or target.get('kind') != 'building':
-                raise ValueError('Capture requires a visible neutral oil derrick')
+            building_interaction(order, view, view, {'capture','attack'})
         if order.get('action') == 'attack':
             target = visible.get(order.get('target'))
             if not target or target.get('relation') != 'enemy':

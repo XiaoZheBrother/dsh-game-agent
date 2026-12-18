@@ -72,6 +72,38 @@ class RoundTests(unittest.TestCase):
         self.adapter.status['failure']='old failure'
         self.adapter.status['runtime']={'battlefield':{'ready':True,'sessionId':'new'}}
         self.assertFalse(self.rounds.poll(self.director));self.assertEqual(self.director.session,'new')
+    def test_scoped_auto_next_never_replays_or_adopts_a_different_channel(self):
+        self.adapter.end()
+        self.rounds.poll(self.director)
+        self.now+=16
+        self.rounds.poll(self.director)
+        self.assertEqual(len(self.adapter.starts),1)
+        other=NativeAdapter()
+        other.channel="separate"
+        other.status["runtime"]["battlefield"]["sessionId"]="not-the-next-round"
+        r=GameRounds(self.store,other,lambda:self.now)
+        self.assertFalse(r.enabled())
+        d=GameDirector(self.store,Model(),other)
+        self.assertFalse(r.poll(d))
+        self.assertIsNone(d.session)
+        self.assertTrue(self.rounds.poll(self.director))
+        self.assertEqual(len(self.adapter.starts),1)
+    def test_default_channel_preserves_old_unresolved_restart(self):
+        with self.store.connect() as db:
+            db.execute('CREATE TABLE game_rounds(session TEXT PRIMARY KEY, phase TEXT, result TEXT, due REAL, next_session TEXT)')
+            db.execute("INSERT INTO game_rounds VALUES ('s1','requested','{}',90,NULL)")
+        self.adapter.end()
+        r=GameRounds(self.store,self.adapter,lambda:self.now)
+        self.assertTrue(r.enabled())
+        self.assertTrue(r.poll(self.director))
+        self.assertFalse(self.adapter.starts)
+        self.adapter.status["runtime"]={"battlefield":{"ready":True,"sessionId":"s2"}}
+        self.assertFalse(r.poll(self.director))
+        self.assertEqual(self.director.session,"s2")
+        GameRounds(self.store,self.adapter,lambda:self.now)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT phase FROM game_channel_rounds WHERE session='s1'").fetchone()[0],"running")
+            self.assertEqual(db.execute("SELECT phase FROM game_rounds WHERE session='s1'").fetchone()[0],"requested")
     def test_old_round_pending_orders_are_not_carried_over(self):
         self.director.submit('viewer','造电厂'); self.adapter.end(); self.rounds.poll(self.director)
         self.assertEqual(self.director.pending,[])

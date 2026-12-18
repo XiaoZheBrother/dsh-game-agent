@@ -153,6 +153,7 @@ class GameDirector:
         self.mode = 'chat'
         self.epoch = 0
         self.session = None
+        self.viewer_book = None
         self.status = '已暂停'
         self.last_error = None
         self.stop_event = threading.Event()
@@ -170,10 +171,16 @@ class GameDirector:
         self.read_retry_at = 0
         self.read_failures = 0
         self.reply_jobs = queue.Queue(maxsize=40)
+        self.started = False
+        self.realtime = None
+        if getattr(adapter, 'realtime', False) is True:
+            from ra2_live import RealtimeControl
+            self.realtime = RealtimeControl(self)
 
     def snapshot(self):
         with self.lock:
             return dict(enabled=self.enabled, mode=self.mode, status=self.status, queued=len(self.pending),
+                        controller=self.realtime.info() if self.realtime else None,
                         session=self.session, error=self.last_error, lessons=self.store.recall(),
                         campaignObjective=self.objectives.current(self.session) if self.session else None,
                         reviewJobs=self.review_jobs.status() if self.review_jobs else [],lessonReviews=LessonLifecycle(self.store).status(),gameKnowledge=self.store.learning.knowledge.context(),
@@ -192,6 +199,11 @@ class GameDirector:
             if enabled: self.mode = 'game'
             self.epoch += 1
             self.status = '等待战况' if enabled else '已暂停'
+        if self.realtime:
+            if enabled:
+                self.realtime.wake.set()
+            else:
+                self.realtime.stop_match()
         self.store.record('control', {'enabled': enabled})
 
     def chat_mode(self):
@@ -219,7 +231,9 @@ class GameDirector:
             if event_id is None:
                 return None
             # Reserve immediately, before classification; invalidate any in-flight autonomous plan.
-            self.pending.append(dict(id=event_id, uid=identity(uid), name=str(name)[:40], text=text, received=time.time()))
+            self.pending.append(dict(id=event_id, uid=identity(uid), name=str(name)[:40], text=text,
+                received=time.time(), match=self.session,
+                generation=self.realtime.generation if self.enabled and self.realtime else None))
             self.commentary.take(viewer_waiting=True)
             self.epoch += 1
         return event_id
@@ -297,6 +311,10 @@ class GameDirector:
             with self.lock:
                 if not self.enabled and not self.pending:
                     return
+                # Real adapters run the match loop. This worker only classifies
+                # external messages. It never becomes a second controller.
+                if self.realtime and not self.pending:
+                    return
                 if time.monotonic() < self.read_retry_at:
                     return
                 epoch = self.epoch
@@ -315,6 +333,10 @@ class GameDirector:
                 kind = classified.get('kind')
                 if kind != 'command':
                     # Chat and uncertain intent never call the game adapter.
+                    rt = self.realtime.rt if self.realtime else None
+                    if rt and rt.latest and not rt.end.is_set():
+                        current = rt.latest
+                        self.latest_observation, self.latest_observed_at = current.world, current.at
                     recent = [e for e in self.store.events(20) if e['kind']=='step']
                     context = {'enabled':self.enabled, 'session':self.session,
                                'latestObservation':self.latest_observation, 'observedAt':self.latest_observed_at,
@@ -327,6 +349,14 @@ class GameDirector:
                     return
                 if not self.enabled:
                     self.reply(item, '游戏操作已暂停，这条先不执行。', 'paused')
+                    return
+                if self.realtime:
+                    if not self.realtime.accept(item):
+                        self.reply(item, '这条指令已经过期或对局已切换，没有执行。', 'cancelled')
+                    else:
+                        self.store.record('viewer-command-delivered',dict(
+                            messageId=item['id'],session=item['match'],channel=self.adapter.channel,
+                            status='delivered-to-actor'))
                     return
             reading_initial = True
             if self.rounds and self.enabled and self.rounds.poll(self):
@@ -344,6 +374,9 @@ class GameDirector:
                 raise RuntimeError('游戏尚未进入对局')
             if self.session and session != self.session:
                 raise RuntimeError('对局已更换，请在控制台重新确认后继续')
+            if not self.viewer_book or self.viewer_book.session != session:
+                from viewer_learning import ViewerLearning
+                self.viewer_book = ViewerLearning('红警2',session,home=getattr(self.model,'home',None))
             self.session = session
             if self.tactics.session is None:
                 prior = next((e for e in reversed(self.store.events(30))
@@ -382,6 +415,8 @@ class GameDirector:
             before['campaign'] = self.objectives.context(before)
             before['opportunities'] = self.opportunities.update(before)
             before['gameKnowledge'] = {'game':'yr','verifiedCases':self.store.learning.knowledge.context()['verifiedCases']}
+            if self.viewer_book and self.viewer_book.items:
+                before['gameKnowledge']['viewerReports'] = self.viewer_book.context()
             self.latest_observation = copy.deepcopy(before)
             self.latest_observed_at = time.time()
             intent = item['text'] if item else None
@@ -568,7 +603,7 @@ class GameDirector:
                         if item:
                             self.reply(item, '刚才没读到战况，这条还没有执行。我正在重连，恢复后你可以再指挥我。', 'connection')
                 return
-            if self.rounds and self.enabled:
+            if not self.realtime and self.rounds and self.enabled:
                 try:
                     if self.rounds.poll(self): return
                 except Exception:
@@ -610,12 +645,22 @@ class GameDirector:
         return ids
 
     def start(self):
+        with self.lock:
+            if self.started:
+                return
+            self.started = True
+        if self.realtime:
+            threading.Thread(target=self.realtime.run, daemon=True, name="game-realtime").start()
         def replies():
             while not self.stop_event.is_set():
                 if not self.process_reply(): self.stop_event.wait(.1)
         def loop():
-            while not self.stop_event.wait(1):
-                self.tick()
+            try:
+                while not self.stop_event.wait(1):
+                    self.tick()
+            finally:
+                if self.realtime:
+                    self.realtime.stop_match()
         def reviews():
             while not self.stop_event.wait(2):
                 try:
