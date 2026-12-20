@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import game_entry
+import game_dispatch
 import game_conditions
 import json
 import sys
@@ -92,7 +93,7 @@ MANUAL = """你是大肥鱼，本人正在玩《红色警戒2》战役，整局�
 通常返回一个 JSON 对象。所有字段可选。plan 是持续意图，steps 是动作数组，每项有 method 和 params。一个动作也可直接用 method、params。简短的 expectation 可写在步骤内表示你预期能观察到什么。不需要解释内部思考。
 可在同一轮最终回答中分两行独立提交。操作已定时首行 {"commit":本轮step数字,"steps":[...]}，完整换行立即生效，第二行仅发言字段。若先有反应，首行 {"reaction":本轮step数字,"say":"..."}，第二行仅操作字段。首行不可撤回或重复。没有第二部分用普通单行即可。
 say 是可选现场原话。whileVisible 是发言所需的可见 ID 数组，可用 eventIndex 指向观察到的事件编号、validForMs 表示从事件起能说多久还应景。紧急发言可用 urgent:true 插到未播队列前。事后感想可设 speechMode:"reflection"。speechToAudience 是已播，playback 是播放中，unspoken 还没播。speechReview 是状态变化或未完整播出的旧句。对照最新现场和回执，你可以在 say 中沿用、改说或略过。不要为了解说耽搁操作。
-每项立即动作按序调度。后续项依赖前项被接收才可做时写 after="previous"。需要等待条件再做可给步骤设 when，未到条件不会挡住其他独立动作。when 可设 product(产品建好)、visible(ID数组)、event(事件名)、afterMs、arrived({x,y}，同时给 units 和容差 radius)；expiresMs 到期取消。cancel 是撤销尚未发出步骤的 ID 数组。outstanding 是还在执行的步骤。已接收不等于已生效。每条命令以单独回执和后续观察为准。离开视野不代表消失或死亡。重复提交会产生真实操作。
+独立动作按各自的操作对象调度。后续项依赖前项被接收才可做时写 after="previous"。需要等待条件再做可给步骤设 when，未到条件不会挡住其他独立动作。when 可设 product(产品建好)、visible(ID数组)、event(事件名)、afterMs、arrived({x,y}，同时给 units 和容差 radius)；expiresMs 到期取消。cancel 是撤销尚未发出步骤的 ID 数组。outstanding 是还在执行的步骤。已接收不等于已生效。每条命令以单独回执和后续观察为准。离开视野不代表消失或死亡。重复提交会产生真实操作。
 wait={durationMs,stopOn:[事件名]} 可以指定下一次想在何时观察。事件有 damage、joined、roster-left、contact、left-view、production-ready、hud、support-change、receipt。也可只等待。follow 用自己选定的己方 ID 数组持续跟镜头，空数组停止跟拍，手动 look 也可解除。
 now.mine 每行是 [ID,类型,x,y,血量,原生状态,当前可见1/0]，inViewOthers 为 [ID,类型,所有者编号,关系,x,y]。contact 表示进入视野的非己方，unknown 是未知阵营。frontiers 仅为迷雾边缘采样，不保证可走。sidebar、frontiers 等未变时省略。hud 是画面文字识别，可能有误。factoryExit 记录首次观察到的位置和同类设施距离。增援或占领也可能出现新成员，距离不能单独证明主要设施已切换。任务、地图、判断和你说给观众的话分开记。outcomes 标出提交及下一次观察到的变化，二者不必然有因果关系。
 transitions 里 latest 是最近一次变化，otherIds 是本轮同类事件还涉及过的其他对象。look 默认只确认已提交，视野变化看下一帧。后续依赖可见对象时用 when.visible，确实要等镜头停稳可以在 look 参数加 settle:true。
@@ -110,7 +111,7 @@ class CampaignTools:
     continuous_signals = frozenset({"damage"})
     live_signals = frozenset({"hud", "support-change"})
     fast_signals = frozenset({"damage", "contact", "roster-left"})
-    reaction_tools = game_conditions.TOOLS + """
+    reaction_tools = game_dispatch.TOOLS + "\n" + game_conditions.TOOLS + """
 本游戏 test 路径可读 ["cash"]、["frame"]、["mine","对象ID","属性"]、["seen","对象ID","属性"]。mine 属性有 health、visible(布尔)、mission、type、x、y；seen 对应 inViewOthers，只有 type、owner、relation、x、y。count 集合为 mine 或 seen。事件按可观察到的事实，不推断阵营；离开视野不代表死亡。"""
 
     break_observation = (interrupts - {"contact"}) | {"read-error"}

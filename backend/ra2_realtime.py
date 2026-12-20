@@ -14,6 +14,7 @@ from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 from game_adapter import Ra2Adapter
+from game_dispatch import Plan
 from game_context import receipt_summary, rows
 from game_placement import Placement
 from game_realtime import Sample, compact
@@ -302,6 +303,18 @@ def display(view, previous=None):
     return result
 
 
+def check_subject(method, p):
+    """Only classify and send one unambiguous set of actor-selected subjects."""
+    if "unit" in p and "units" in p:
+        raise ValueError("choose unit or units")
+    if method == "repair-bridge" and set(p) != {"unit", "target"}:
+        raise ValueError("repair-bridge requires unit and target")
+    if method == "evacuate" and set(p) not in ({"building"}, {"unit"}):
+        raise ValueError("evacuate requires a single building")
+    if method == "garrison" and set(p) not in ({"unit", "target"}, {"units", "target"}):
+        raise ValueError("garrison requires members and one target")
+
+
 def sanitize(method, params, actions):
     """No actor-owned transport IDs or launcher methods, including nested orders."""
     if not isinstance(params, dict):
@@ -310,6 +323,7 @@ def sanitize(method, params, actions):
     if reserved.intersection(params):
         raise ValueError("transport fields are managed by the driver")
     p = dict(params)
+    check_subject(method, p)
     if method in ("batch", "place-building"):
         key = "orders" if method == "batch" else "afterOrders"
         if method == "batch" or key in p:
@@ -351,7 +365,44 @@ def validate_targets(view, method, params):
         return {"status": "not-sent", "reason": "target no longer visible", "target": params["target"]}
 
 
+def dispatch_plan(request, origin):
+    """Classify writes using this game's public roster and production tabs."""
+    method = request["method"]
+    p = request.get("params") or {}
+    if method not in {"act", "order-group", "batch", "garrison", "repair-bridge", "evacuate"}:
+        return Plan()
+    check_subject(method, p)
+    action = p.get("action", method)
+    if action in {"produce", "cancel", "suspend"} or method == "batch":
+        src = p.get("orders") if method == "batch" else [p]
+        # Preserve opaque batches, error-policy options and combined UI
+        # operations. Only simple independent quantities can yield safely.
+        if (not isinstance(src, list) or not 1 <= len(src) <= 32 or (method == "batch" and set(p) != {"orders"})
+                or any(not isinstance(o, dict) or o.get("action") not in {"produce", "cancel", "suspend"}
+                       or set(o) - {"action", "type", "count"} or not isinstance(o.get("type"), str) or not o["type"]
+                       for o in src)):
+            return Plan()
+        tabs = {r["type"]: r.get("tab") for r in rows(origin.world.get("sidebar"))}
+        claims = frozenset("queue:" + str(tabs[o["type"]]) for o in src if tabs.get(o["type"]) is not None)
+        if any(tabs.get(o["type"]) is None for o in src):
+            claims = frozenset()
+        if not all(o["action"] == "produce" for o in src) or method == "order-group":
+            return Plan(claims)
+        mode, expanded = production_batch(method, p)
+        if mode != "batch" or len(expanded["orders"]) < 2:
+            return Plan(claims)
+        return Plan(claims, tuple(dict(request, method="act", params=dict(op)) for op in expanded["orders"]))
+    if action in {"place", "camera", "select-power", "target-power"}:
+        return Plan()
+    units = ra2_travel.subjects(p)
+    if method == "evacuate" and p.get("building"):
+        units.add(str(p["building"]))
+    claims = frozenset("entity:" + uid for uid in units)
+    return Plan(claims, replaces=claims)
+
+
 class Ra2:
+    dispatch_plan = staticmethod(dispatch_plan)
     travel = staticmethod(ra2_travel.travel)
     positions = staticmethod(ra2_travel.positions)
     distance_to = staticmethod(ra2_travel.distance_to)

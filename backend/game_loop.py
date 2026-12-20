@@ -5,6 +5,7 @@ import time
 from threading import Thread
 
 import game_conditions
+import game_dispatch
 from game_realtime import atomic, compact
 from game_turn import COMMAND_FIELDS, VOICE_FIELDS, InvalidEnvelope, Turn, unique
 from game_world import EventWindow, attribution, repeated_notice
@@ -148,6 +149,10 @@ def normalize_choice(value):
     steps = value.get("steps") or []
     if not isinstance(steps, list):
         raise TypeError("steps must be a list")
+    if steps:
+        # Flatten before crew ownership and dependency checks, including
+        # streamed first-line commits. No second writer or nested privilege.
+        steps = value["steps"] = game_dispatch.expand_parallel(steps)
     for item in steps:
         if (
             not isinstance(item, dict)
@@ -311,7 +316,9 @@ class Loop:
         with self.rt.cv:
             jobs = list(self.rt.pending) + ([self.rt.active] if self.rt.active else [])
             return [
-                {"id": j.key, "request": j.request, "active": j == self.rt.active}
+                {"id": j.key, "request": j.request, "active": j == self.rt.active,
+                 **({"accepted": len(j.execution.results), "requested": len(j.plan.pieces)}
+                    if j.execution.results else {})}
                 for j in jobs
                 if not j.key.startswith("view/")
             ]

@@ -48,7 +48,26 @@ client.request = async function (method, params) {
   }
   let result;
   try {
-    result = await send(method, params);
+    const read = async () => {
+      const value = await send(method, params);
+      if (method === 'commandStatus' &&
+          ((value?.commandId !== undefined && value.commandId !== params.commandId) ||
+           (value?.sessionId !== undefined && value.sessionId !== params.sessionId))) {
+        throw new Error('Foreign receipt');
+      }
+      return value;
+    };
+    result = await read();
+    // Native control has a single pending slot. Poll *only its original ID*
+    // within the client's 100 ms idle interval. Never re-send the command.
+    // Slow or stopped games fall back to the normal client deadline.
+    if (method === 'commandStatus' && busy?.commandId === params.commandId) {
+      const until = performance.now() + 96;
+      while (result?.state === 'pending' && performance.now() < until) {
+        await new Promise(resolve => setTimeout(resolve, 8));
+        result = await read();
+      }
+    }
   } catch (error) {
     if (method === 'command' && [200,422].includes(error.status)) refused=true;
     throw error;

@@ -14,6 +14,7 @@ from typing import Callable
 from time import monotonic, time
 
 import game_conditions
+import game_dispatch
 from game_progress import Progress, Travel
 
 
@@ -112,6 +113,11 @@ class Work:
     trigger_event: int | None = None
     registered: int = 0
     selected: int = 0
+    plan: game_dispatch.Plan = field(default_factory=game_dispatch.Plan)
+    execution: game_dispatch.Execution = field(default_factory=game_dispatch.Execution)
+    queued_at: float = field(default_factory=time)
+    ready_at: float | None = None
+    ready_tick: int | None = None
     release_follow: Callable[[], None] | None = None
 
     @property
@@ -144,6 +150,8 @@ class Runtime:
         self.viewer_messages = {}
         self.on_observed = None
         self.awaiting_observation = []
+        self.served = set()
+        self.last_reaction = {}
 
     def priority_input(self, data):
         with self.cv:
@@ -191,6 +199,26 @@ class Runtime:
                         continue
                     self.on_observed(job, sample)
                 self.awaiting_observation = unresolved
+            # Timestamp the first eligible sample even while another native
+            # operation is finishing. Selection and preflight still recheck it.
+            for job in [*self.pending, self.active]:
+                if job is None or job.withdrawn or not job.request.get("when"):
+                    continue
+                running = job.plan.pieces and job.selected
+                if not running and (not job.request.get("react") or job.request.get("after")):
+                    continue
+                try:
+                    if self._note_ready(job, self._ready(job, self.clock())) or not running:
+                        continue
+                except (KeyError, TypeError, ValueError):
+                    if not running:
+                        continue  # The writer closes invalid work on its normal path.
+                # The first false sample revokes the rest of one already
+                # started quantity, even if it becomes true before we yield.
+                if job is self.active:
+                    self._withdraw_active("condition no longer holds")
+                else:
+                    job.withdrawn = "condition no longer holds"
             self.cv.notify_all()
 
     def _sample_loop(self):
@@ -232,6 +260,7 @@ class Runtime:
                 raise ValueError("react requires a condition")
             job = Work(key, origin, request, self.clock(), len(self.events))
             job.registered = next(self.sequence)
+            job.plan = game_dispatch.describe(self.driver, request, origin)
             job.observed_cursor = observed_cursor
             job.viewer = viewer
             # An earlier, already identified job is the only valid parent.
@@ -243,14 +272,21 @@ class Runtime:
             self.log(
                 "dispatch",
                 {"key": key, "at": time(), "origin": origin.tick, "status": "queued", "request": request,
-                 **({"respondTo":viewer["id"]} if viewer else {})},
+                 **({"respondTo":viewer["id"]} if viewer else {}),
+                 **({"objects": sorted(job.plan.claims)} if job.plan.claims else {}),
+                 **({"pieces": len(job.plan.pieces)} if job.plan.pieces else {})},
             )
             self.by_id[key] = job
+            if not self.pending and self.active is None:
+                self.served.clear()
             (self.pending.appendleft if priority else self.pending.append)(job)
             self.cv.notify_all()
             return job
 
     def _complete(self, job, result):
+        result = job.execution.close(result, job.plan)
+        if job.execution.results:
+            result["elapsed_ms"] = round((self.clock() - job.execution.started) * 1000, 2)
         job.receipt = result
         job.completed_tick = self.latest.tick
         self.log("dispatch", {"key": job.key, "at": time(), "status": "closed", "receipt": result})
@@ -263,6 +299,9 @@ class Runtime:
                 self.awaiting_observation.append(job)
             self.emit("receipt", key=job.key, status=result.get("status"), tick=self.latest.tick)
         job.completed_cursor = len(self.events)
+        if job.request.get("react") and result.get("status") in {"confirmed", "submitted"}:
+            for target in job.plan.replaces:
+                self.last_reaction[target] = job
         job.finished.set()
         self.cv.notify_all()
 
@@ -310,21 +349,42 @@ class Runtime:
                 return False
         return game_conditions.ready(rule, self.latest, self.driver)
 
+    def _note_ready(self, job, ready):
+        if not ready:
+            job.ready_at = job.ready_tick = None
+        elif job.ready_at is None:
+            job.ready_at = max(job.queued_at, self.latest.at, self.events[job.trigger_event - 1]["at"]
+                               if job.trigger_event else self.latest.at)
+            job.ready_tick = self.latest.tick
+        return ready
+
+    def _follows(self, job, earlier):
+        while not job.missing_parent:
+            parent = self.by_id.get(job.request.get("after"))
+            if not parent or parent.registered >= job.registered:
+                break
+            if parent is earlier:
+                return True
+            job = parent
+        return False
+
     def _stale_after_reaction(self, job):
         """A reply based on a pre-trigger snapshot cannot silently undo an accepted reaction."""
-        describe = getattr(self.driver, "travel", None)
-        if not describe or job.observed_cursor is None or job.viewer:
+        if job.observed_cursor is None or job.viewer:
             return
-        try:
-            subjects, _ = describe(job.request)
-        except (TypeError, ValueError, KeyError, AttributeError):
-            return  # The adapter checks the request at preflight.
-        for member in subjects:
-            earlier = self.by_id.get(self.progress.latest_by_member.get(member))
+        prior = [self.last_reaction.get(key) for key in job.plan.replaces]
+        describe = getattr(self.driver, "travel", None)
+        if describe:
+            try:
+                subjects, _ = describe(job.request)
+                prior.extend(self.by_id.get(self.progress.latest_by_member.get(i)) for i in subjects)
+            except (TypeError, ValueError, KeyError, AttributeError):
+                pass  # The adapter checks the request at preflight.
+        for earlier in prior:
             if (earlier and earlier.request.get("react") and earlier.completed_cursor is not None
                     and earlier.completed_cursor > job.observed_cursor
                     and (not job.request.get("react") or job.registered > earlier.selected)
-                    and job.request.get("after") != earlier.key):
+                    and not self._follows(job, earlier)):
                 return "reaction already submitted: " + earlier.key
 
     def interruption(self, job):
@@ -352,8 +412,7 @@ class Runtime:
             if self.end.is_set() or self.active is not None:
                 return
             now = self.clock()
-            # FIFO within each priority. A dormant rule never blocks an unrelated order.
-            for job in sorted(self.pending, key=lambda j: (not bool(j.viewer), not j.request.get("react", False))):
+            for job in game_dispatch.ordered(self.pending, self.served):
                 req = job.request
                 limit = req.get("expiresMs")
                 dep = req.get("after")
@@ -387,7 +446,10 @@ class Runtime:
                 if parent and not parent.finished.is_set():
                     continue
                 try:
-                    if not self._ready(job, now):
+                    if not self._note_ready(job, self._ready(job, now)):
+                        if job.execution.results:
+                            self.pending.remove(job)
+                            self._complete(job, {"status": "not-sent", "reason": "condition no longer holds"})
                         continue
                 except (KeyError, TypeError, ValueError) as exc:
                     self.pending.remove(job)
@@ -395,7 +457,11 @@ class Runtime:
                     continue
                 self.pending.remove(job)
                 self.active = job
-                job.selected = next(self.sequence)
+                if not job.plan.claims or not job.plan.claims.isdisjoint(self.served):
+                    self.served.clear()
+                self.served.update(job.plan.claims)
+                if not job.selected:
+                    job.selected = next(self.sequence)
                 return job, self.latest
 
     def execute_one(self):
@@ -404,10 +470,14 @@ class Runtime:
             return False
         job, latest = selected
         started = self.clock()
-        if job.request.get("react"):
+        part = len(job.execution.results)
+        if not part:
+            job.execution.started = started
+        request = job.plan.pieces[part] if job.plan.pieces else job.request
+        if job.request.get("react") and not part:
             rule = job.request["when"]
             self.log("triggers", dict(key=job.key, at=time(), tick=latest.tick, sampleAt=latest.at,
-                                      event=job.trigger_event,
+                                      event=job.trigger_event, readyAt=job.ready_at, readyTick=job.ready_tick,
                                       when=rule, armedMs=round((started-job.queued)*1000, 2)))
         self.log(
             "dispatch",
@@ -416,6 +486,7 @@ class Runtime:
                 "at": time(),
                 "tick": latest.tick,
                 "status": "checking",
+                **({"piece": part + 1} if job.plan.pieces else {}),
                 "queue_ms": round((started - job.queued) * 1000, 2),
             },
         )
@@ -435,9 +506,9 @@ class Runtime:
                 result = {"status": "not-sent", "reason": reason}
             elif hasattr(self.driver, "execute_until"):
                 # An adapter with its own preflight or batch must recheck before each write.
-                result = self.driver.execute_until(job.request, job.origin, latest, remaining)
+                result = self.driver.execute_until(request, job.origin, latest, remaining)
             else:
-                result = self.driver.execute(job.request, job.origin, latest)
+                result = self.driver.execute(request, job.origin, latest)
         except Exception as exc:  # noqa: BLE001 - fail closed at the generic driver boundary
             # Even an I/O failure can occur after a successful write.
             result = {"status": "unknown", "reason": str(exc)[:300]}
@@ -446,6 +517,18 @@ class Runtime:
         result["elapsed_ms"] = round((self.clock() - started) * 1000, 2)
         with self.cv:
             self.active = None
+            if job.plan.pieces:
+                self.log("pieces", {"key": job.key, "piece": part + 1, "at": time(), "receipt": result})
+                if result.get("status") in ("confirmed", "submitted") and part + 1 < len(job.plan.pieces):
+                    job.execution.results.append(result)
+                    reason = self.interruption(job) or ("session finished" if self.end.is_set() else None)
+                    if not reason:
+                        # Retain the original deadline and the order within the
+                        # lane. Ready work on other objects gets a turn first.
+                        self.pending.appendleft(job)
+                        self.cv.notify_all()
+                        return True
+                    result = {"status": "not-sent", "reason": reason}
             self._complete(job, result)
             if result.get("status") == "unknown":
                 self.finish(error=f"Uncertain receipt for {job.key}. Inspect before writing again.")

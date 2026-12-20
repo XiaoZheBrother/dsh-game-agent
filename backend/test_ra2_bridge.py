@@ -43,6 +43,16 @@ class LocalGame(BaseHTTPRequestHandler):
             result = {"state": "pending"}
         elif method == "commandStatus":
             result = {"state": "unknown" if mode in ("refused", "lost") else "submitted"}
+            if mode in ("foreign", "poll", "wrong-session"):
+                self.server.reads += 1
+                assert sent[-1]["commandId"] == request["params"]["commandId"]
+                result["commandId"] = sent[-1]["commandId"]
+                if self.server.reads == 1:
+                    result["state"] = "pending"
+                elif mode == "foreign":
+                    result["commandId"] = "other"
+                elif mode == "wrong-session":
+                    result["sessionId"] = "changed"
         else:
             self.send_error(400)
             return
@@ -66,6 +76,9 @@ class BridgeTests(unittest.TestCase):
             try:
                 for mode, expected in [
                     ("normal", "submitted"),
+                    ("poll", "submitted"),
+                    ("foreign", "unknown"),
+                    ("wrong-session", "unknown"),
                     ("refused", "rejected"),
                     ("late", "partial"),
                     ("changed", "partial"),
@@ -76,6 +89,7 @@ class BridgeTests(unittest.TestCase):
                     with self.subTest(mode=mode):
                         srv.mode = mode
                         srv.sent = []
+                        srv.reads = 0
                         w = Writer(
                             Path(temp),
                             Path(os.environ["RA2_CONTROL_SKILL"]),
@@ -99,6 +113,9 @@ class BridgeTests(unittest.TestCase):
                                 value = w.call(SESSION, "act", p)
                             self.assertEqual(value["status"], expected)
                             self.assertEqual(len(srv.sent), 1)
+                            if mode in ("foreign", "wrong-session", "poll"):
+                                self.assertGreaterEqual(srv.reads, 2)
+                                self.assertEqual(len(value["settled"]), int(mode == "poll"))
                             if mode == "withdrawn":
                                 srv.mode = "normal"
                                 self.assertEqual(w.call(SESSION,"act",p)["status"], "submitted")

@@ -181,6 +181,25 @@ class ViewerTests(unittest.TestCase):
         self.assertTrue(deck.review(grade)[0]["applied"])
         self.assertFalse(self.start(session="next").items)
 
+    def test_same_floor_punctuation_does_not_displace_another_opening(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+
+        one = read_lessons("迷宫", home=self.home)[0]
+        duplicate, other, question = (deepcopy(one) for _ in range(3))
+        for i, entry in enumerate((duplicate, other, question), 2):
+            entry["id"] = str(i)
+        duplicate["card"]["claim"] += "。"
+        other["card"]["claim"] += "。"
+        other["card"]["origin"]["source"] = other["source"] = one["source"] + "2"
+        question["card"]["claim"] += "？"
+        records = [one, duplicate, other, question]
+        with patch("viewer_learning.read_lessons", return_value=records):
+            book = ViewerLearning("迷宫", "game", home=self.home, folder=self.play)
+            self.assertEqual(list(book.items.values()), [one, other, question])
+            again = ViewerLearning("迷宫", "game", home=self.home, folder=self.play, resume=True)
+            self.assertEqual(again.context(), book.context())
+
     def test_source_scope_and_switch(self):
         book = self.start(game="maze")
         self.assertEqual(book.context()[0]["source"], self.origin)

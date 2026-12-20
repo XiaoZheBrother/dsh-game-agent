@@ -286,12 +286,18 @@ class ViewerLearning:
                     if row and row["source"] == ref["source"]:
                         self.items[f"V{index}"] = row
             elif not resume:
-                chosen, seen = [], set()
+                chosen, seen, floors = [], set(), set()
                 for row in rows:
-                    if row["card"]["claim"] in seen:
+                    card = row["card"]
+                    claim = card["claim"]
+                    # Two extracts of the same comment, with and without its
+                    # final full stop, must not double its opening exposure.
+                    floor = (card["origin"]["source"], unicodedata.normalize("NFKC", claim).strip().rstrip("。."))
+                    if claim in seen or floor in floors:
                         continue
                     chosen.append(row)
-                    seen.add(row["card"]["claim"])
+                    seen.add(claim)
+                    floors.add(floor)
                 self.items = {f"V{i}": r for i, r in enumerate(chosen, 1)}
                 if path and self.items:
                     _snapshot(
