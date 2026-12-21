@@ -11,11 +11,15 @@ class GameExperience:
                 game TEXT, lesson TEXT, source TEXT, verdict TEXT, data TEXT,
                 PRIMARY KEY(game,lesson,source))""")
 
-    def record(self, game, lesson, source, verdict, data, parent=None):
+    def record(self, game, lesson, source, verdict, data, parent=None, *, only_new=False):
         if verdict not in ('candidate','keep','revise','retire','inconclusive'):
             raise ValueError('Unknown review verdict')
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if only_new and db.execute(
+                "SELECT 1 FROM game_experience_versions WHERE game=? AND lesson=? LIMIT 1", (game, lesson)
+            ).fetchone():
+                return False
             if parent is not None:
                 latest=db.execute("SELECT source FROM game_experience_versions WHERE game=? AND lesson=? ORDER BY rowid DESC LIMIT 1",(game,lesson)).fetchone()
                 if latest != (parent,):
@@ -79,13 +83,23 @@ class GameExperience:
         if not relevant:
             return None
         proposal=decide(dict(item=item,steps=relevant))
-        allowed={t['step'] for t in relevant if t.get('confirmed')}
+        allowed = {
+            t["step"] for t in relevant
+            if t.get("confirmed") is True and type(t.get("step")) is int and t["step"] >= 0
+        }
         refs=proposal.get('steps') or []
         valid=isinstance(refs,list) and bool(refs) and all(type(i) is int and i in allowed for i in refs)
         verdict=proposal.get('verdict') if valid else 'inconclusive'
         if verdict not in ('keep','revise','retire'):
             verdict='inconclusive'
         card=dict(item['card'])
+        if not str(item["id"]).startswith("viewer-"):
+            # Only the reviewed revision and its own confirmed steps count.
+            card.pop("tested", None)
+            verified = {t["step"] for t in relevant if t.get("confirmed") is True
+                        and type(t.get("step")) is int and t.get("expect") == card.get("expect")}
+            if verdict == "keep" and set(refs) <= verified:
+                card["tested"] = {"previous": item["source"], "steps": list(dict.fromkeys(refs))}
         if verdict=='revise':
             fields=('claim','when','expect','tags')
             if all(isinstance(proposal.get(k),str) and proposal[k].strip() for k in fields[:3]) and isinstance(proposal.get('tags'),list) and all(isinstance(t,str) and t for t in proposal['tags']) and proposal['tags']:

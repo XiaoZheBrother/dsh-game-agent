@@ -118,6 +118,28 @@ def lab(tmp_path):
         crew.join()
 
 
+def test_persistent_control_menu_only_in_owner_response_format(lab):
+    actor = lab.actor
+    hint = actor.reply_format()
+    for key in ("steps", "react", "delegate", "id", "when", "durationMs", "uses", "options", "intent", "revoke",
+                "action", "units", "target", "cell"):
+        assert key in hint
+    assert all("delegate" not in loop.reply_format() and "revoke" not in loop.reply_format()
+               for loop in lab.crew.loops.values() if loop is not actor)
+    assert not lab.local.active and not lab.writes
+    lab.submit(delegate=[permit()])
+    assert lab.local.view()["active"][0]["id"] == "g"
+    assert actor.reply_format() == hint
+    lab.submit(revoke=["g"])
+    assert actor.reply_format() == hint and not lab.local.active
+    previous = actor.board.delegation
+    try:
+        actor.board.delegation = None
+        assert "delegate" not in actor.reply_format() and "revoke" not in actor.reply_format()
+    finally:
+        actor.board.delegation = previous
+
+
 def test_explicit_authority_only_and_one_shot(lab):
     t = lab
     assert "delegate" in t.actor.intro

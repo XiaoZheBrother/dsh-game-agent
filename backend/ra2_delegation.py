@@ -6,6 +6,48 @@ from ra2_attention import entities
 from ra2_travel import cell
 
 VERBS = {"move", "attack-move", "attack", "scatter", "stop", "guard", "deploy"}
+LABELS = {
+    "move": "移动到", "attack-move": "攻击移动到", "attack": "攻击对象",
+    "scatter": "散开", "stop": "停下", "guard": "警戒", "deploy": "部署",
+}
+
+
+def _point(position):
+    if not position or position.get("x") is None or position.get("y") is None:
+        return "未知"
+    return f"({position['x']},{position['y']})"
+
+
+def present(packet):
+    """Describe observations and the exact authorized alternatives, without ranking them."""
+    view, event, options = packet["observation"], packet["event"], packet["options"]
+    mine = {k: [v["type"], _point(v["cell"]), v["health"], {"mission": v.get("mission")}]
+            for k, v in view["mine"].items()}
+    targets = {p["target"] for p in options.values() if "target" in p}
+    visible = []
+    for uid, obj in view["visible"].items():
+        item = [obj["type"], _point(obj["cell"]), obj.get("relation") or "unknown"]
+        if uid in targets or uid in event.get("ids", ()):
+            item += [uid, obj.get("owner")]
+        visible.append(item)
+    if not targets.issubset(view["visible"]):
+        raise ValueError("missing target")
+    facts = dict(触发=event["kind"], 我方=mine, 周围=visible)
+    if "test" in event:
+        facts["已满足条件"] = event["test"]
+    if set(event.get("ids", ())) != set(mine):
+        facts["触发对象"] = event.get("ids", [])
+    labels = {}
+    for key, cmd in options.items():
+        label = LABELS[cmd["action"]]
+        if "cell" in cmd:
+            label += _point(cmd["cell"])
+        if "target" in cmd:
+            label += cmd["target"]
+        if set(cmd["units"]) != set(mine):
+            label += "，执行者 " + ",".join(cmd["units"])
+        labels[key] = label
+    return dict(现场=facts, 当前意图=packet["intent"]), labels
 
 
 def _alive(index, uid):
@@ -58,6 +100,11 @@ class Field:
 
     def __init__(self, actions):
         self.actions = VERBS & set(actions)
+        self.option_format = (
+            "options 各项为 {action,units:[己方ID],cell?,target?}，可用 "
+            + ",".join(sorted(self.actions))
+            + "。contact 可用 targetOwner 代替 target。可监听 " + ",".join(sorted(self.events)) + "。"
+        )
         self.help = (
             "这里的 delegate[].options 每项是一个原生编组参数对象，写 action 和 units(己方在册机动单位ID字符串数组)。"
             "动作范围 "

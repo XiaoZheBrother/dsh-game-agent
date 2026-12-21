@@ -64,6 +64,13 @@ class Delegation:
     def __init__(self, choose, adapter, *, ttl=4.0):
         self.choose, self.adapter, self.ttl = choose, adapter, ttl
         self.instructions = HELP + "\n" + adapter.help
+        # The same concise contract survives compaction and in-flight updates.
+        # No suggested use, preferred action, expiry or scenario-specific cue.
+        self.menu = (
+            "顶层可选 delegate:[{id,when,durationMs,uses,options,intent?}] 让本地 Qwen 在范围内择一、放弃或交回。"
+            "when 用 {event,subject?,test?} 或 {test}。revoke:[id] 撤回，[\"*\"] 全收回。"
+            + getattr(adapter, "option_format", "")
+        )
         self.active, self.changes, self.keys = {}, {}, {}
         self.history, self.pending = deque(maxlen=4), deque()
         self.serial = 0
@@ -330,6 +337,9 @@ class Delegation:
     def _settle(self, q, selected, packet, ms):
         p, rt = q.permit, self.rt
         extra = dict(question=q.serial, choice=selected, packet=packet, elapsedMs=ms, sourceFrame=q.sample.tick)
+        if hasattr(selected, "audit"):
+            extra["ballot"] = selected.audit
+            selected = str(selected)
         if reason := self._stale(q):
             self._log(p, "ignored", reason=reason, **extra)
             return
@@ -344,6 +354,8 @@ class Delegation:
             return
         n, request, _ = entry
         source = dict(id=p.name, grantStep=p.step, question=q.serial, option=n + 1, trigger=q.event.get("index"))
+        if extra.get("ballot", {}).get("recalls"):
+            source["recalledLessonIds"] = [r["id"] for r in extra["ballot"]["recalls"]]
         command = dict(deepcopy(request), delegated=source, expiresMs=max(0, (q.deadline - rt.clock()) * 1000))
         if "test" in p.spec["when"]:
             command["when"] = {"test": p.spec["when"]["test"]}
@@ -395,6 +407,8 @@ class Delegation:
                 options={k: deepcopy(cmd["params"]) for k, (_, cmd, _) in q.commands.items()},
             )
             packet["observation"] = self.adapter.project(q.sample, packet)
+            if "test" in p.spec["when"]:
+                packet["event"]["test"] = deepcopy(p.spec["when"]["test"])
             selected = self.choose(deepcopy(packet))
             with rt.cv:
                 self._settle(q, selected, packet, round((rt.clock() - start) * 1000, 2))

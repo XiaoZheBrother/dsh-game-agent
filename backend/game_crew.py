@@ -346,7 +346,10 @@ class MemberLoop(Loop):
     def reply_format(self):
         if not self.role.controls:
             return ""
-        return super().reply_format() + self.role.scope
+        hint = super().reply_format() + self.role.scope
+        if self.board.delegation and self.role.name == self.board.roles.primary:
+            hint += "\n" + self.board.delegation.menu
+        return hint
 
     def prepare_packet(self, packet, sample):
         packet["team"] = self.board.view(sample, self.role.name)

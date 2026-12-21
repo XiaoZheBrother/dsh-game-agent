@@ -58,6 +58,8 @@ def options(argv=None, *, default_mode="campaign"):
     p.add_argument("--event-driven", action="store_true", help="Wake the active crew on changes and actor watches.")
     p.add_argument("--local-advice-port", type=int, help="Private loopback llama.cpp, GAME_ADVICE_KEY required.")
     p.add_argument("--local-delegation", action="store_true", help="Offer revocable scoped options to the primary controller. Starts unarmed.")
+    p.add_argument("--local-experience", action="store_true",
+                   help="Read scoped game notes and link the native post-game review as an unverified candidate.")
     p.add_argument("--attention-weights", type=Path, help="Optional local observation-only ranking coefficients.")
     p.add_argument("--base-model", help="Optional separate model for the base role of --crew.")
     p.add_argument("--intel-model", help="Optional separate model for the observer role of --crew.")
@@ -94,6 +96,8 @@ def options(argv=None, *, default_mode="campaign"):
         p.error("local advice requires --event-driven")
     if args.local_delegation and args.local_advice_port is None:
         p.error("local delegation requires --local-advice-port")
+    if args.local_experience and args.local_advice_port is None:
+        p.error("local experience requires --local-advice-port")
     if args.attention_weights and args.local_advice_port is None:
         p.error("attention weights require a local advisor")
     if not args.brief:
@@ -163,6 +167,7 @@ class CampaignTools:
     def __init__(self, game, store, guide, root, mode="campaign", host=None):
         self.game, self.store, self.guide, self.root = game, store, guide, root
         self.viewer_book = None
+        self.local_book = None
         self.host = host
         self.channel = getattr(getattr(game,"adapter",None),"channel","1")
         self.mode = mode
@@ -230,16 +235,18 @@ class CampaignTools:
         journal, never as a completed lesson. A frame does not prove causality.
         """
         key = hashlib.sha256((self.channel + "\0" + sample.session + "\0" + job.key).encode()).hexdigest()
+        grant = job.request.get("delegated") or {}
         self.store.record(
             "step",
             {
                 "session":sample.session, "mode":self.mode, "actionId":job.key,
                 "channel":self.channel, "viewer":job.viewer,
-                "source":"viewer" if job.viewer else "autonomous", "before":job.origin.world, "after":sample.world,
+                "source":"viewer" if job.viewer else "delegated" if grant else "autonomous",
+                "before":job.origin.world, "after":sample.world,
                 "plan":job.request, "receipt":job.receipt,
-                "expectedOutcome":job.request.get("expectation"), "localSkill":False,
+                "expectedOutcome":job.request.get("expectation"), "localSkill":bool(grant),
                 "trigger":"realtime", "lessonTests":[], "adoptedLessonIds":[],
-                "recalledLessonIds":[],
+                "recalledLessonIds":grant.get("recalledLessonIds", []),
             },
             event_id="realtime-" + key,
         )
@@ -247,12 +254,14 @@ class CampaignTools:
     def query(self, name, params, sample):
         if name == "recall":
             local = self.store.recall(sample.world)
+            query = params.get("query", "")
+            more = {}
+            if self.local_book and isinstance(query, str) and 0 < len(query) <= 100:
+                if prior := self.local_book.recall({"intent": query}, control=False):
+                    more["priorGameNotes"] = prior
             if self.viewer_book and self.viewer_book.items:
-                return {
-                    "ownExperience": local,
-                    **self.viewer_book.lookup(params.get("query", ""), params.get("page", 1)),
-                }
-            return local
+                more.update(self.viewer_book.lookup(query, params.get("page", 1)))
+            return {"ownExperience": local, **more} if more else local
         if name == "map":
             return self.game.timeline.read(params.get("center"), params.get("radius"))
         if name == "manual":
@@ -357,7 +366,8 @@ def run_owned(args):
         if not team_mode or not driven:
             raise ValueError("A local advisor requires event-driven crew mode")
         from game_local_advice import LocalChoice, Advisory
-        sidecar_config = (LocalChoice(port, os.environ.pop("GAME_ADVICE_KEY", "")),
+        from ra2_delegation import present
+        sidecar_config = (LocalChoice(port, os.environ.pop("GAME_ADVICE_KEY", ""), present=present),
                           ra2_attention.Priorities(getattr(args, "attention_weights", None)))
     if slow_model and (not args.model or not 0 < args.strategy_interval < args.strategy_ttl < float("inf")):
         raise ValueError("Dual model games require an explicit player and valid strategy timing")
@@ -457,6 +467,17 @@ def run_owned(args):
         rt.on_observed = lambda job, after: trace.later(tools.record_observation, job, after)
         book = ViewerLearning("红警2", sample.session, folder=root, home=getattr(args,"viewer_home",None), resume=bool(binding))
         tools.viewer_book = book
+        shared_book = None
+        if sidecar_config and getattr(args, "local_experience", False):
+            from game_local_memory import LocalBook
+            if book.home:
+                shared_book = book.home / "feiyu-runtime" / "character.sqlite3"
+            snapshot_book = LocalBook.capture(
+                book.game, sample.session, database=shared_book, viewers=book.items.values(), store=store
+            )
+            sidecar_config[0].memory = snapshot_book
+            tools.local_book = snapshot_book
+            trace("local-memory", dict(session=sample.session, status="loaded", **snapshot_book.summary()))
         if slow_model:
             tools.manual = tools.manual.replace("用同一会话多想一轮复查局势", "让后台的自己复查局势")
             tools.manual += (
@@ -579,6 +600,7 @@ def run_owned(args):
                 "eventDriven": driven,
                 "localAdviceOnly": bool(sidecar_config) and not enable_local,
                 "localDelegation": enable_local,
+                "localExperience": bool(sidecar_config and getattr(args, "local_experience", False)),
                 "ranking": bool(getattr(args, "attention_weights", None)),
                 "requestPacing": getattr(args, "request_pacing", {}),
                 "sceneFreshMs": args.scene_fresh_ms,
@@ -706,15 +728,15 @@ def run_owned(args):
                     if not crew:
                         loop.step += 1
                     loop.speak(summary, rt.latest, closing=True)
-                store.record(
-                    mode+"-reflection",
-                    {
-                        "session":sample.session,
-                        "native": rt.result,
-                        "thread": loop.actor.thread,
-                        "reflection": summary,
-                    },
-                )
+                note = dict(session=sample.session, native=rt.result, thread=loop.actor.thread, reflection=summary)
+                event_id = store.record(mode+"-reflection", note)
+                if shared_book:
+                    from game_local_memory import remember
+                    try:
+                        saved = remember(shared_book, book.game, mode, event_id, note)
+                        trace("local-memory", dict(session=sample.session, status="review", result=saved))
+                    except Exception as error:
+                        trace("errors", dict(phase="local-memory", error=type(error).__name__, event=event_id))
             except Exception as e:  # noqa: BLE001 - preserve the native result even if reflection fails
                 trace("errors", {"at": time.time(), "phase": "reflection", "error": str(e)[:240]})
             review_by_owner(book, crew, rt.latest, trace)
