@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 from contextlib import ExitStack
@@ -11,6 +12,7 @@ from pathlib import Path
 import game_conditions
 import game_dispatch
 import game_entry
+import ra2_attention
 import ra2_selection
 from game_narration import DEFAULT_SCENE_MS
 from game_realtime import Runtime, atomic, check_journal, compact, exclusive_output
@@ -53,6 +55,9 @@ def options(argv=None, *, default_mode="campaign"):
         help="Split operations, analysis and speech into persistent roles.",
     )
     p.add_argument("--commentary-model", help="Optional separate speech author for --crew only.")
+    p.add_argument("--event-driven", action="store_true", help="Wake the active crew on changes and actor watches.")
+    p.add_argument("--local-advice-port", type=int, help="Private loopback llama.cpp, GAME_ADVICE_KEY required.")
+    p.add_argument("--attention-weights", type=Path, help="Optional local observation-only ranking coefficients.")
     p.add_argument("--base-model", help="Optional separate model for the base role of --crew.")
     p.add_argument("--intel-model", help="Optional separate model for the observer role of --crew.")
     p.add_argument(
@@ -82,6 +87,12 @@ def options(argv=None, *, default_mode="campaign"):
         help="Review stale scene commentary before playback (milliseconds from observation).",
     )
     args=p.parse_args(argv)
+    if args.event_driven and not args.crew:
+        p.error("event-driven play requires --crew")
+    if args.local_advice_port is not None and not args.event_driven:
+        p.error("local advice requires --event-driven")
+    if args.attention_weights and args.local_advice_port is None:
+        p.error("attention weights require a local advisor")
     if not args.brief:
         if args.mode=="campaign":
             p.error("Supply the current mission briefing with --brief")
@@ -105,6 +116,9 @@ act(action,unit 或 units,视动作可给 cell、target、type、count)；order-
 
 
 class CampaignTools:
+    attention_route = staticmethod(ra2_attention.route)
+    branch_help = ra2_attention.HELP
+    continuations = staticmethod(ra2_attention.continuations)
     camera_follow_step = True
     expand_steps = staticmethod(expand_steps)
     supported_events = EVENTS
@@ -330,6 +344,15 @@ def run_owned(args):
     slow_model = getattr(args, "strategy_model", None)
     crew_models = crew_routing(args)
     team_mode = crew_models is not None
+    driven = getattr(args, "event_driven", False)
+    port = getattr(args, "local_advice_port", None)
+    sidecar_config = None
+    if port is not None:
+        if not team_mode or not driven:
+            raise ValueError("A local advisor requires event-driven crew mode")
+        from game_local_advice import LocalChoice, Advisory
+        sidecar_config = (LocalChoice(port, os.environ.pop("GAME_ADVICE_KEY", "")),
+                          ra2_attention.Priorities(getattr(args, "attention_weights", None)))
     if slow_model and (not args.model or not 0 < args.strategy_interval < args.strategy_ttl < float("inf")):
         raise ValueError("Dual model games require an explicit player and valid strategy timing")
     if (root / "原生结算.json").exists():
@@ -375,6 +398,7 @@ def run_owned(args):
         raise
     driver.timeline = timeline
     rt = Runtime(driver, trace, args.sample_ms / 1000)
+    driver.event_driven = driven
     eyes = PlayerEyes(
         rt, lambda: driver.optics.image(driver.page), root / "决策画面", trace, ocr=args.ocr
     )
@@ -546,6 +570,9 @@ def run_owned(args):
                 "mode":mode,
                 "channel": args.channel,
                 "observationMs": args.sample_ms,
+                "eventDriven": driven,
+                "localAdviceOnly": bool(sidecar_config),
+                "ranking": bool(getattr(args, "attention_weights", None)),
                 "requestPacing": getattr(args, "request_pacing", {}),
                 "sceneFreshMs": args.scene_fresh_ms,
                 "brief": args.brief,
@@ -586,6 +613,8 @@ def run_owned(args):
                 lifetime=args.strategy_ttl,
                 resume=bool(binding),
                 request_pacing=getattr(args, "request_pacing", None),
+                event_driven=driven,
+                sidecar=Advisory(*sidecar_config, trace) if sidecar_config else None,
             )
             loop = crew.loops["speaker"]
         else:

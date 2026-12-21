@@ -103,7 +103,10 @@ class Turn:
             more = self.parse(tail) if tail.strip() else {}
             allowed = VOICE_FIELDS if self.kind == "commit" else COMMAND_FIELDS
             if self.control_only:
-                allowed = {"note"}
+                allowed = {"note", "notify"}
+                if "notify" in more and (not more.get("note") or not isinstance(more["notify"], list)
+                                         or not all(isinstance(n, str) for n in more["notify"])):
+                    raise ValueError("Handoff requires a note and recipient roles")
                 if not isinstance(more.get("note", ""), str):
                     raise ValueError("Only a textual note can follow control commands")
             if more.keys() - allowed:

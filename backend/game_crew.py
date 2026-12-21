@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass
 
 from game_admission import Admission, parse_pacing
+import game_attention
 from game_loop import CONTINUATION_TOOLS, Loop, SceneSignals, fatal_turn
 from game_turn import Turn
 from game_realtime import atomic
@@ -65,6 +66,9 @@ class Roles:
             raise ValueError("Cannot cancel another role's order")
         for step in answer.get("steps") or ():
             dep = step.get("after")
+            if "membersFrom" in step and (not isinstance(step["membersFrom"], str)
+                                          or not assigned(step["membersFrom"])):
+                raise ValueError("Cannot bind another role's receipt")
             if dep and dep not in ("previous", "arrived", "observed") and not assigned(dep):
                 raise ValueError("Cannot couple to another role's order")
             method = step["method"]
@@ -282,6 +286,13 @@ class MemberLoop(Loop):
         super().__init__(*args, **kwargs)
         self.board, self.role = board, role
         self.admission = self.slot = None
+        self.watch = None
+
+    def validate_binding(self, item):
+        self.board.roles.check(self.role, {"steps": [item]}, self.mine)
+
+    def validate_binding_list(self, steps):
+        self.board.roles.check(self.role, {"steps": steps}, self.mine)
 
     def before_observation(self):
         if self.admission:
@@ -316,6 +327,14 @@ class MemberLoop(Loop):
     def prepare_packet(self, packet, sample):
         packet["team"] = self.board.view(sample, self.role.name)
         packet["role"] = self.role.name
+        if self.watch:
+            packet["wokeFor"] = self.watch.wake
+            if self.role.controls and self.board.sidecar:
+                detail = self.board.sidecar.current(sample)
+                if detail:
+                    packet["localAttention"] = detail
+            if self.role.controls and hasattr(self.tools, "continuations"):
+                self.tools.continuations(self, sample, packet)
         if not self.voice or not hasattr(self.voice, "context"):
             packet.pop("speechToAudience", None)
             packet.pop("playback", None)
@@ -441,13 +460,25 @@ class MemberLoop(Loop):
             self.log("denied", dict(warning, at=time.time()))
             self.extras.append(warning)
             return
+        recipients = answer.get("notify", [])
+        if recipients and (not self.watch or not isinstance(recipients, list) or not answer.get("note")
+                           or not all(isinstance(n, str) and n in self.board.roles.members
+                                      and n != self.role.name for n in recipients)):
+            self.extras.append({"notify": "handoff requires note and other active role names"})
+            recipients = []
         self.board.post(self.role.name, sample, self.step, answer.get("plan"), answer.get("note"))
+        if recipients:
+            self.rt.emit("handoff", tick=sample.tick, sender=self.role.name,
+                         step=self.step, to=sorted(set(recipients)))
         if self.role.controls:
             return super().act(answer, sample, cursor, **kwargs)
         if self.role.speaks:
             self.speak(answer, sample, cursor=cursor)
         self.plan = answer.get("plan", self.plan)
         self.inspect = answer.get("screen") is True
+        if self.watch:
+            self.watch.sleep(answer.get("wait") or {}, cursor, [])
+            return
         if self.inspect or self.rt.end.is_set():
             return
         # A new event or the actor's own next observation request, never
@@ -497,6 +528,8 @@ class Crew:
     def play(self):
         if self.workers:
             raise RuntimeError("Crew already started")
+        if getattr(self.board, "sidecar", None):
+            self.board.sidecar.start()
         for name, loop in self.loops.items():
             worker = threading.Thread(
                 target=self._run, args=(name, loop), name="player-" + name, daemon=True
@@ -506,6 +539,8 @@ class Crew:
         self.board.rt.end.wait()
 
     def join(self):
+        if getattr(self.board, "sidecar", None):
+            self.board.sidecar.close()
         # Let a final answer be logged as unapplied. Slow calls are local to
         # their role, and must not outlive the journal when the match closes.
         until = time.monotonic() + 30
@@ -537,9 +572,26 @@ def assemble(
     lifetime=90,
     resume=False,
     request_pacing=None,
+    event_driven=False,
+    sidecar=None,
 ):
     """Bind any adapter's roles to the common Loop and Runtime interfaces."""
     board = Board(rt, roles, root, log, lifetime)
+    board.sidecar = sidecar
+    if sidecar and not event_driven:
+        raise ValueError("Local suggestions require event-driven observation")
+    if sidecar:
+        def read(previous, cursor):
+            with rt.cv:
+                if rt.latest is previous and len(rt.events) == cursor and not rt.end.is_set():
+                    rt.cv.wait(.25)
+                return rt.latest, len(rt.events), rt.events[cursor:]
+
+        def intentions(sample):
+            return {n: str(row["plan"])[:96] for n, row in board.view(sample).items()
+                    if roles.members[n].controls and row.get("plan")}
+
+        sidecar.connect(read, intentions, rt.end.is_set)
     threads = {a.thread for a in actors.values()}
     if not all(threads) or len(threads) != len(roles.members) or set(actors) != set(roles.members):
         raise ValueError("Each role needs its own thread")
@@ -591,6 +643,13 @@ def assemble(
         )
         if resume:
             loop.recover()
+        if event_driven:
+            loop.watch = game_attention.Watch(loop)
+            loop.intro += "\n" + game_attention.PROTOCOL
+            if role.controls:
+                loop.intro += "\n" + game_attention.CONTROL + getattr(tools, "branch_help", "")
+            if advisor is not None and role.name == roles.primary:
+                advisor.strategy_due = loop.watch.strategy_due
         loop.admission = bind(actors[name], name)
         members[name] = loop
     return Crew(board, members, log)

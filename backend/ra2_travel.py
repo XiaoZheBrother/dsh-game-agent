@@ -53,7 +53,8 @@ def reject_nested_conditions(method, params):
     # These belong on the entire queued operation. A batch or building order
     # is one driver call, not a collection of individually armed reactions.
     reserved = {"when", "react", "test", "subject", "afterMs", "expiresMs", "event",
-                "after", "afterArrival", "afterObservation", "cancelOn"}
+                "after", "afterArrival", "afterObservation", "cancelOn", "membersFrom",
+                "boundMembers", "branch", "locate"}
     for name in ("orders", "afterOrders"):
         children = params.get(name, [])
         for child in children if isinstance(children, list) else ():
@@ -111,6 +112,7 @@ def expand_steps(steps):
                     when=dict(units=list(ids), arrived=points[i - 1], radius=r),
                 )
                 req.pop("react", None)  # Only the first waypoint is an independent trigger.
+                req.pop("branch", None)
                 # The actor's expectation is for the whole route.
             if i + 1 < len(points):
                 req.pop("expectation", None)

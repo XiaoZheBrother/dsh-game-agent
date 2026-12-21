@@ -18,8 +18,8 @@ wait.stopOn 只选择何时再判断，不会替你取消已授权的动作。�
 
 # The same actor can play for an hour after its initial message has been compressed.
 # Treat off-schema action proposals as unsubmitted, never as a pass or a live order.
-PLAY_FIELDS = COMMAND_FIELDS | VOICE_FIELDS | {"step", "session", "role", "note", "commit", "reaction"}
-STEP_FIELDS = {"method", "params", "after", "when", "stopOn", "expiresMs", "expectation", "react"}
+PLAY_FIELDS = COMMAND_FIELDS | VOICE_FIELDS | {"step", "session", "role", "note", "commit", "reaction", "notify", "screen"}
+STEP_FIELDS = {"method", "params", "after", "when", "stopOn", "expiresMs", "expectation", "react", "branch", "membersFrom", "locate"}
 PLAY_FORMAT = '操作用 steps:[{method,params}]，即时条件在步骤内加 react:true 和 when。不操作可用 {}。'
 
 
@@ -66,7 +66,7 @@ class SceneSignals:
             return not repeated_notice(previous, e)
         if e["kind"] not in self.continuous or not e.get("ids"):
             return True
-        if e.keys() - {"kind", "index", "tick", "at", "ids"}:
+        if e.keys() - {"kind", "index", "tick", "at", "ids", "kinds"}:
             return True
         return any((e["kind"], str(i)) not in self.known for i in e["ids"])
 
@@ -121,6 +121,8 @@ def parse_choice(text, *, play=False):
 def normalize_choice(value):
     if not isinstance(value, dict):
         raise TypeError("Expected an object")
+    if "screen" in value and type(value["screen"]) is not bool:
+        raise ValueError("screen must be a boolean")
     if "milestone" in value and not isinstance(value["milestone"], str):
         raise TypeError("milestone must be a string")
     if "say" in value and value["say"] is not None and not isinstance(value["say"], str):
@@ -583,12 +585,20 @@ class Loop:
         """Compile only explicit work. A prose plan never produces a command."""
         supported = getattr(self.tools, "supported_events", None)
         for item in steps:
+            if "branch" in item and (not isinstance(item["branch"], str) or not item["branch"].strip()
+                                     or not item.get("when") or not item.get("react")):
+                raise ValueError("branch needs a name and a guarded reaction")
+            if item.keys() & {"membersFrom", "locate"}:
+                validate = getattr(self.rt.driver, "validate_extensions", None)
+                if not validate:
+                    raise ValueError("adapter does not support action extensions")
+                validate(item)
             if item.keys() & {"subject", "test", "afterMs", "event"}:
                 raise ValueError("predicate outside when")
             if item.keys() & {"afterArrival", "afterObservation", "cancelOn", "arrivalRadius"}:
                 raise ValueError("reserved continuation fields")
             if "react" in item and (type(item["react"]) is not bool or (
-                    item["react"] and not (item.get("when") or {}).keys() - {"afterMs"})):
+                    item["react"] and not item.get("membersFrom") and not (item.get("when") or {}).keys() - {"afterMs"})):
                 raise ValueError("react requires a state or event condition in when")
             stop = item.get("stopOn", [])
             if not isinstance(stop, list) or not all(
@@ -602,6 +612,9 @@ class Loop:
         previous = None
         for raw in steps:
             item = dict(raw)
+            if "branch" in item and (not isinstance(item["branch"], str) or not item["branch"].strip()
+                                     or not item.get("react") or not item.get("when")):
+                raise ValueError("invalid expanded branch")
             after = item.get("after")
             if item["method"] in {
                 "monitor", "wait", "speak", "observe", "screen", "consult", "guide",
@@ -620,7 +633,7 @@ class Loop:
                     raise ValueError("continuation requires a previous action")
                 if after == "observed":
                     rule = item.get("when") or {}
-                    if not rule.keys() - {"afterMs"}:
+                    if not rule.keys() - {"afterMs"} and not item.get("membersFrom"):
                         raise ValueError("observed needs a state or event condition")
                     item["afterObservation"] = True
                 else:
@@ -636,6 +649,8 @@ class Loop:
                     item["afterArrival"] = True
                 item["after"] = "previous"
             rule = item.get("when") or {}
+            if rule.get("event") == "handoff" or "handoff" in item.get("cancelOn", ()):
+                raise ValueError("directed handoff is only a wake event")
             if "event" in rule:
                 event = rule["event"]
                 if not isinstance(event, str) or not event.strip() or (supported and event not in supported):
@@ -658,6 +673,23 @@ class Loop:
         steps = self.executable_steps(answer.get("steps") or [])
         with self.rt.cv:
             self.rt.check_current(sample, self.observed_cursor)
+            for pos, item in enumerate(steps):
+                if "membersFrom" in item:
+                    if not pos or item.get("after") != "previous" or not item.get("afterObservation"):
+                        raise ValueError("membersFrom needs an observed predecessor")
+                    source = self.rt.by_id.get(item["membersFrom"])
+                    if not source or not source.receipt or source.receipt.get("status") not in ("submitted", "confirmed"):
+                        raise ValueError("membersFrom requires a submitted receipt")
+                    eligible = getattr(self.rt.driver, "current_member_source", None)
+                    if eligible and not eligible(source, self.rt.by_id.values()):
+                        raise ValueError("membersFrom is no longer current")
+                    steps[pos] = self.rt.driver.bind_members(item, steps[pos-1], source, sample)
+                    self.validate_binding(steps[pos])
+                if item["method"] in ("wait", "monitor") and getattr(self, "watch", None):
+                    self.watch.validate(item.get("params", {}))
+            if getattr(self, "watch", None):
+                self.watch.validate(answer.get("wait") or {})
+                self.validate_binding_list(steps)
             viewer = None
             if answer.get("respondTo") is not None:
                 seen = self.rt.viewer_messages.get(answer["respondTo"])
@@ -665,6 +697,12 @@ class Loop:
                     raise ValueError("Unknown viewer command")
                 viewer = seen[1]
             return self.queue_steps(answer, steps, sample, viewer)
+
+    def validate_binding(self, item):
+        """A team rechecks the complete scope after substituting public member IDs."""
+
+    def validate_binding_list(self, steps):
+        """Complete expanded list, before any cancellation, camera change or enqueue."""
 
     def queue_steps(self, answer, steps, sample, viewer):
         if "milestone" in answer:
@@ -824,6 +862,14 @@ class Loop:
         if self.extras or self.rt.end.is_set():
             return
         self.last_wait_sec = None
+        if getattr(self, "watch", None):
+            # A missed frame or screen:true asks for an image on the *next*
+            # observation. Only the explicit query tool requests one now.
+            if answer.get("screen") is True:
+                self.inspect = True
+            if not any(step["method"] == "screen" for step in answer.get("steps", [])):
+                self.watch.sleep(wait, cursor, order)
+            return
         if wait:
             events = wait.get("stopOn") or list(self.tools.wake)
             known = getattr(self.tools, "supported_events", None)
@@ -956,6 +1002,8 @@ class Loop:
             self.begin_cycle(s)
             if self.rt.end.is_set():
                 break
+            if getattr(self, "watch", None):
+                self.watch.mark(s, cursor)
             message, images = self.compose(s, cursor)
             if self.step == 1 or self.previous is None:
                 message = self.intro + "\n" + message

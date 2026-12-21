@@ -152,6 +152,8 @@ class Runtime:
         self.awaiting_observation = []
         self.served = set()
         self.last_reaction = {}
+        self.branch_winners = {}
+        self.last_change = {}
 
     def priority_input(self, data):
         with self.cv:
@@ -255,6 +257,11 @@ class Runtime:
             self.check_current(origin, observed_cursor)
             rule = request.get("when") or {}
             game_conditions.validate_rule(rule, self.driver)
+            if rule.get("event") == "handoff" or "handoff" in (request.get("cancelOn") or ()):
+                raise ValueError("directed handoff is only a wake event")
+            if "branch" in request and (not isinstance(request["branch"], str) or not request["branch"].strip()
+                                        or not request.get("react") or not key.rpartition(".")[0]):
+                raise ValueError("invalid conditional branch")
             if "react" in request and (type(request["react"]) is not bool or (
                     request["react"] and not rule.keys() - {"afterMs"})):
                 raise ValueError("react requires a condition")
@@ -299,9 +306,17 @@ class Runtime:
                 self.awaiting_observation.append(job)
             self.emit("receipt", key=job.key, status=result.get("status"), tick=self.latest.tick)
         job.completed_cursor = len(self.events)
-        if job.request.get("react") and result.get("status") in {"confirmed", "submitted"}:
+        # Partial batches can move some members. Do not let a stale branch
+        # overwrite any possibly touched member; camera-only work is separate.
+        partial_write = (result.get("status") == "partial" and
+                         (result.get("operation") or {}).get("status") != "not-sent" and
+                         any(r.get("state") == "submitted" for r in result.get("settled") or ()
+                             if isinstance(r, dict)))
+        if result.get("status") in {"confirmed", "submitted"} or partial_write:
             for target in job.plan.replaces:
-                self.last_reaction[target] = job
+                self.last_change[target] = job
+                if job.request.get("react"):
+                    self.last_reaction[target] = job
         job.finished.set()
         self.cv.notify_all()
 
@@ -391,6 +406,17 @@ class Runtime:
         """An actor can withdraw unsubmitted work on events of its own choosing."""
         if job.withdrawn:
             return job.withdrawn
+        if "branch" in job.request:
+            first = self.branch_winners.get((job.key.rpartition(".")[0], job.request["branch"]))
+            if first and first != job.key:
+                return "alternate branch already selected: " + first
+        if job.request.get("react") or job.request.get("membersFrom"):
+            for subject in job.plan.replaces:
+                change = self.last_change.get(subject)
+                if (change and change.registered > job.registered
+                        and change.key.rpartition(".")[0] != job.key.rpartition(".")[0]
+                        and not self._follows(change, job)):
+                    return "newer order already submitted: " + change.key
         if not job.key.startswith("view/") and job.cursor < self.priority_after:
             return "superseded by viewer input"
         kinds = job.request.get("cancelOn")
@@ -462,6 +488,8 @@ class Runtime:
                 self.served.update(job.plan.claims)
                 if not job.selected:
                     job.selected = next(self.sequence)
+                    if "branch" in req:
+                        self.branch_winners[job.key.rpartition(".")[0], req["branch"]] = job.key
                 return job, self.latest
 
     def execute_one(self):

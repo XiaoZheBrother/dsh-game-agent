@@ -101,6 +101,7 @@ class Advisor:
         self.replies = {}
         self.epoch = 0
         self.last_scheduled = -math.inf
+        self.strategy_due = None
         self.thread = threading.Thread(target=self._worker, name="game-strategy", daemon=True)
         self.thread.start()
 
@@ -122,7 +123,8 @@ class Advisor:
             self.latest = (sample, step, state, tuple(images))
             if supplement:
                 return
-            if sample.clock - self.last_scheduled >= self.interval and not self.pending:
+            if (sample.clock - self.last_scheduled >= self.interval and not self.pending
+                    and (not self.strategy_due or self.strategy_due())):
                 self.last_scheduled = sample.clock
                 self.pending.append(("strategy", "", step, self.epoch))
                 self.cv.notify()

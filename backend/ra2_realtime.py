@@ -14,6 +14,7 @@ from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 import game_conditions
+import ra2_attention
 import ra2_selection
 import ra2_travel
 from game_adapter import Ra2Adapter
@@ -406,6 +407,11 @@ def dispatch_plan(request, origin):
                 or any(not isinstance(o, dict) or o.get("action") not in {"produce", "cancel", "suspend"}
                        or set(o) - {"action", "type", "count"} or not isinstance(o.get("type"), str) or not o["type"]
                        for o in src)):
+            # Opaque batches stay ordering barriers, but an accepted newer
+            # command still supersedes the same members' old armed branches.
+            if method == "batch" and isinstance(src, list):
+                return Plan(replaces=frozenset("entity:" + uid for op in src if isinstance(op, dict)
+                                               for uid in ra2_travel.subjects(op)))
             return Plan()
         tabs = {r["type"]: r.get("tab") for r in rows(origin.world.get("sidebar"))}
         claims = frozenset("queue:" + str(tabs[o["type"]]) for o in src if tabs.get(o["type"]) is not None)
@@ -427,6 +433,9 @@ def dispatch_plan(request, origin):
 
 
 class Ra2:
+    validate_extensions = staticmethod(ra2_attention.validate_extensions)
+    bind_members = staticmethod(ra2_attention.bind_members)
+    current_member_source = staticmethod(ra2_attention.current_member_source)
     dispatch_plan = staticmethod(dispatch_plan)
     travel = staticmethod(ra2_travel.travel)
     positions = staticmethod(ra2_travel.positions)
@@ -560,7 +569,13 @@ class Ra2:
             self.log.sample(sample)
         if old is None:
             return [{"kind": "start"}]
-        return list(changes(old.world, v))
+        signals = list(changes(old.world, v))
+        if getattr(self, "event_driven", False):
+            for event in signals:
+                if event["kind"] in ("damage", "roster-left"):
+                    before = indexes(old.world)[0]
+                    event["kinds"] = sorted({before[i].get("kind", "") for i in event["ids"]})
+        return signals
 
     @staticmethod
     def facts(sample):
@@ -663,6 +678,33 @@ class Ra2:
             ):
                 return {"status": "not-sent", "reason": "condition no longer holds"}
             own, visible = indexes(v)
+            ra2_attention.check_members(request, v)
+            if request.get("locate"):
+                self.validate_extensions(request)
+                key = p["unit"]
+                before = indexes(origin.world)[0].get(key)
+                subject = own.get(key)
+                if (not before or not subject or subject["kind"] != "building"
+                        or str(subject["owner"]) != str(v["player"])
+                        or any(before.get(k) != subject.get(k) for k in ("kind", "type", "owner", "cell"))):
+                    raise ValueError("cannot identify the original owned facility")
+                if key not in visible:
+                    focusing = True
+                    focus = self._write(origin.session, "look", {"cell": subject["cell"]}, remaining_ms)
+                    focusing = False
+                    if focus["status"] != "confirmed":
+                        return {**focus, "focus": focus, "operation": {"status": "not-sent"},
+                                "reason": focus.get("reason", "focus not confirmed")}
+                    v = self.check.read("observe")
+                    own, visible = indexes(v)
+                    if (v.get("sessionId") != origin.session or v.get("player") != origin.world["player"]
+                            or v.get("frame", -1) < max(latest.tick, focus.get("frame", 0))
+                            or key not in own or key not in visible
+                            or any(own[key].get(k) != before[k] for k in ("kind", "type", "owner", "cell"))
+                            or not still_visible({key: before}, visible, [key])):
+                        raise ValueError("facility not verified after focus")
+                    if request.get("when") and not self.ready(request["when"], Sample(origin.session, v["frame"], v)):
+                        raise ValueError("condition no longer holds after focus")
             if getattr(self, "player_ui", False) and method in ("act", "order-group", "batch"):
                 old_owned, old_visible = indexes(origin.world)
                 then, now = old_visible | old_owned, visible | own
@@ -738,6 +780,8 @@ class Ra2:
                     own.get(k, {}).get("kind") != "infantry" for k in ids
                 ):
                     raise ValueError("visible building and owned infantry required")
+                ra2_attention.recheck_entry(origin.world, v, ids, p["target"])
+                roster = ra2_attention.checked_roster(v, ids, p["target"])
                 method, p = "order-group", {"action": "attack", "units": ids, "target": p["target"]}
             if method == "repair-bridge":
                 if own.get(p["unit"], {}).get("type") not in ("ENGINEER", "SENGINEER", "YENGINEER") or (
@@ -778,6 +822,7 @@ class Ra2:
                 return dict(**blocked, checkedFrame=v["frame"])
         except (ValueError, IndexError, KeyError, TypeError, AttributeError, ConnectionError) as exc:
             return {
+                **({"operation": {"status": "not-sent"}} if focus else {}),
                 "status": "unknown" if focusing else ("partial" if focus else "not-sent"),
                 "reason": str(exc)[:240],
                 "focus": focus,
@@ -820,4 +865,7 @@ class Ra2:
         checked = v["frame"]
         if method == "player-order":
             checked = max(checked, result.get("selectionFrame", 0), result.get("clickFrame", 0))
-        return dict(receipt_summary(result), checkedFrame=checked)
+        receipt = dict(receipt_summary(result), checkedFrame=checked)
+        if request["method"] == "garrison" and receipt.get("status") == "submitted":
+            receipt["checkedRoster"] = roster
+        return receipt
