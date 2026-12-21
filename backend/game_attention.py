@@ -89,6 +89,8 @@ class Watch:
             return True
         if kind == "handoff":
             return role.name in event["to"]
+        if kind == "local-return":
+            return role.name == event["to"]
         if kind == "advice":
             return (role.controls and event.get("topic") != "strategy") or (explicit and kind in explicit)
         if kind in ("receipt", "progress-changed", "arrived"):

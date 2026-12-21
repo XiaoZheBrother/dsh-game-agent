@@ -54,6 +54,8 @@ class Roles:
 
     def check(self, role, answer, assigned):
         """Reject mixed requests atomically, before cancelling or moving a camera."""
+        if answer.keys() & {"delegate", "revoke"} and role.name != self.primary:
+            raise ValueError("Only the designated controller may delegate")
         if "follow" in answer and not role.camera:
             raise ValueError("Camera owned by a different role")
         if not role.speaks and answer.get("say"):
@@ -137,6 +139,7 @@ class Board:
         self.session = rt.latest.session
         self.lifetime = lifetime
         self.lock = threading.Lock()
+        self.delegation = None
         self.notes = {}
         self.owners = {}
         for row in read_stream(root, "crew-cycles"):
@@ -287,12 +290,33 @@ class MemberLoop(Loop):
         self.board, self.role = board, role
         self.admission = self.slot = None
         self.watch = None
+        self.withdrawal_step = None
 
     def validate_binding(self, item):
         self.board.roles.check(self.role, {"steps": [item]}, self.mine)
 
     def validate_binding_list(self, steps):
         self.board.roles.check(self.role, {"steps": steps}, self.mine)
+
+    def withdraw(self, answer, sample):
+        # A valid withdrawal cannot be held hostage by a malformed new
+        # plan or a failing continuation. Do not replay after early commit.
+        if ("revoke" in answer and self.board.delegation and self.withdrawal_step != self.step):
+            self.validate_answer(answer, sample)
+            self.board.delegation.update(self.role, {"revoke":answer["revoke"]},
+                                         sample, self.step, self.observed_cursor)
+            self.withdrawal_step = self.step
+
+    def issue(self, answer, sample):
+        self.withdraw(answer, sample)
+        return super().issue(answer, sample)
+
+    def queue_steps(self, answer, steps, sample, viewer):
+        # Single entry point shared by early commit and the ordinary single record.
+        if "delegate" in answer:
+            self.board.delegation.update(self.role, {"delegate": answer["delegate"]},
+                                         sample, self.step, self.observed_cursor)
+        return super().queue_steps(answer, steps, sample, viewer)
 
     def before_observation(self):
         if self.admission:
@@ -327,6 +351,8 @@ class MemberLoop(Loop):
     def prepare_packet(self, packet, sample):
         packet["team"] = self.board.view(sample, self.role.name)
         packet["role"] = self.role.name
+        if self.board.delegation and self.role.name == self.board.roles.primary:
+            packet["localControl"] = self.board.delegation.view()
         if self.watch:
             packet["wokeFor"] = self.watch.wake
             if self.role.controls and self.board.sidecar:
@@ -347,6 +373,8 @@ class MemberLoop(Loop):
         ):
             for item in group:
                 item["by"] = self.issuer(item["id"])
+                if self.board.delegation:
+                    self.board.delegation.attribute(item)
         if self.board.roles.project:
             return self.board.roles.project(self.role, packet, sample)
         return packet
@@ -410,6 +438,7 @@ class MemberLoop(Loop):
             if self.rt.end.is_set():
                 return
             try:
+                self.withdraw(packet, sample)
                 self.board.roles.check(self.role, packet, self.mine)
                 self.log("commits", dict(step=self.step, at=time.time(), frame=sample.tick,
                                          decision=packet, kind=kind))
@@ -431,7 +460,9 @@ class MemberLoop(Loop):
             return {}, ([], {}, []), False, "本轮没有提交，重新看回执再决定。" + refused[:150]
         if turn.warning:
             self.log("errors", dict(step=self.step, at=time.time(), phase="tail", error=turn.warning[:200]))
-        return self.validate_answer(answer, sample), released, False, (
+        self.validate_answer(answer, sample)
+        self.withdraw(answer, sample)
+        return answer, released, False, (
             "仅首行已提交，请以回执为准。" if turn.warning else None
         )
 
@@ -450,6 +481,7 @@ class MemberLoop(Loop):
         if self.rt.end.is_set():
             return
         try:
+            self.withdraw(answer, sample)
             self.board.roles.check(self.role, answer, self.mine)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             warning = {
@@ -528,6 +560,8 @@ class Crew:
     def play(self):
         if self.workers:
             raise RuntimeError("Crew already started")
+        if self.board.delegation:
+            self.board.delegation.start()
         if getattr(self.board, "sidecar", None):
             self.board.sidecar.start()
         for name, loop in self.loops.items():
@@ -539,6 +573,8 @@ class Crew:
         self.board.rt.end.wait()
 
     def join(self):
+        if self.board.delegation:
+            self.board.delegation.close()
         if getattr(self.board, "sidecar", None):
             self.board.sidecar.close()
         # Let a final answer be logged as unapplied. Slow calls are local to
@@ -574,10 +610,15 @@ def assemble(
     request_pacing=None,
     event_driven=False,
     sidecar=None,
+    local_control=None,
 ):
     """Bind any adapter's roles to the common Loop and Runtime interfaces."""
     board = Board(rt, roles, root, log, lifetime)
     board.sidecar = sidecar
+    if local_control is not None:
+        if not event_driven:
+            raise ValueError("Local control requires event-driven observation")
+        local_control.bind(board)
     if sidecar and not event_driven:
         raise ValueError("Local suggestions require event-driven observation")
     if sidecar:
@@ -648,6 +689,8 @@ def assemble(
             loop.intro += "\n" + game_attention.PROTOCOL
             if role.controls:
                 loop.intro += "\n" + game_attention.CONTROL + getattr(tools, "branch_help", "")
+            if local_control and role.name == roles.primary:
+                loop.intro += "\n" + local_control.instructions
             if advisor is not None and role.name == roles.primary:
                 advisor.strategy_due = loop.watch.strategy_due
         loop.admission = bind(actors[name], name)

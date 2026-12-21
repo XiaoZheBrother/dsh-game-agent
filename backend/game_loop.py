@@ -649,7 +649,7 @@ class Loop:
                     item["afterArrival"] = True
                 item["after"] = "previous"
             rule = item.get("when") or {}
-            if rule.get("event") == "handoff" or "handoff" in item.get("cancelOn", ()):
+            if rule.get("event") in ("handoff","local-return") or any(k in ("handoff","local-return") for k in item.get("cancelOn", ())):
                 raise ValueError("directed handoff is only a wake event")
             if "event" in rule:
                 event = rule["event"]
@@ -670,6 +670,8 @@ class Loop:
         return result
 
     def issue(self, answer, sample):
+        if answer.keys() & {"delegate", "revoke"} and not getattr(getattr(self, "board", None), "delegation", None):
+            raise ValueError("Local delegation is unavailable")
         steps = self.executable_steps(answer.get("steps") or [])
         with self.rt.cv:
             self.rt.check_current(sample, self.observed_cursor)

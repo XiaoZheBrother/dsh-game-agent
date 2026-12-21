@@ -15,6 +15,7 @@ from pathlib import Path
 
 import game_conditions
 import ra2_attention
+import ra2_delegation
 import ra2_selection
 import ra2_travel
 from game_adapter import Ra2Adapter
@@ -497,6 +498,7 @@ class Ra2:
             return {"status": "not-sent", "reason": "session finished"}
         if remaining_ms is None:
             return self.writer.call(session, method, params, **extra)
+        before_ms = time.time()*1000
         remaining = remaining_ms()
         if remaining is not None and remaining <= 0:
             return {"status": "not-sent", "reason": "expired"}
@@ -506,7 +508,7 @@ class Ra2:
             return left is None or left > 0
 
         return self.writer.call(session, method, params,
-                                deadline_ms=None if remaining is None else time.time()*1000+remaining,
+                                deadline_ms=None if remaining is None else before_ms+remaining,
                                 still_current=current, **extra)
 
     def close(self):
@@ -678,6 +680,7 @@ class Ra2:
             ):
                 return {"status": "not-sent", "reason": "condition no longer holds"}
             own, visible = indexes(v)
+            ra2_delegation.preflight(request, v)
             ra2_attention.check_members(request, v)
             if request.get("locate"):
                 self.validate_extensions(request)
@@ -801,7 +804,7 @@ class Ra2:
                 ]
             blocked = validate_targets(v, method, p)
             if method == "check-control" or (
-                blocked and blocked.get("missing") and getattr(self, "player_ui", False)
+                blocked and blocked.get("missing") and "delegated" not in request and getattr(self, "player_ui", False)
                 and method == request["method"] and not interactions
                 and any(i not in own for i in blocked["missing"])
             ):

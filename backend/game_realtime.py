@@ -119,6 +119,7 @@ class Work:
     ready_at: float | None = None
     ready_tick: int | None = None
     release_follow: Callable[[], None] | None = None
+    clearance: Callable[[], str | None] | None = None
 
     @property
     def last_known_tick(self):
@@ -154,11 +155,14 @@ class Runtime:
         self.last_reaction = {}
         self.branch_winners = {}
         self.last_change = {}
+        self.delegation = None
 
     def priority_input(self, data):
         with self.cv:
             if self.end.is_set() or not self.latest or data["id"] in self.viewer_messages:
                 return False
+            if self.delegation:
+                self.delegation.revoke_all("viewer-input")
             self.priority_after = self.emit("viewer-command", message=data, tick=self.latest.tick)["index"]
             self.viewer_messages[data["id"]] = (self.priority_after, data)
             self.cancel([j.key for j in self.pending] + ([self.active.key] if self.active else []),
@@ -187,9 +191,21 @@ class Runtime:
                 self.emit("late-observation", tick=sample.tick)
                 return
             self.latest = sample
+            # A native helper may already be between Python's final
+            # preflight and send. Signal loss before any observer/disk I/O.
+            if self.active and self.active.clearance and not self.active.withdrawn:
+                try:
+                    invalid = "match-end" if sample.world.get("terminal") else self.active.clearance()
+                except Exception:
+                    invalid = "eligibility unavailable"
+                if invalid:
+                    self._withdraw_active(invalid)
             self.samples += 1
+            start = len(self.events)
             for signal in self.driver.diff(old, sample):
                 self.emit(tick=sample.tick, **signal)
+            if self.delegation and not sample.world.get("terminal"):
+                self.delegation.observe(sample, self.events[start:])
             self.progress.observe(sample, self.emit)
             if sample.world.get("terminal"):
                 self.finish(result=sample.world["terminal"])
@@ -245,7 +261,8 @@ class Runtime:
         if observed_cursor is not None and observed_cursor < self.priority_after:
             raise ValueError("New viewer command arrived before submission")
 
-    def enqueue(self, key, request, origin, priority=False, *, observed_cursor=None, viewer=None):
+    def enqueue(self, key, request, origin, priority=False, *, observed_cursor=None, viewer=None,
+                clearance=None, deadline=None):
         with self.cv:
             if not isinstance(request, dict) or not isinstance(request.get("method"), str):
                 raise TypeError("missing action method")
@@ -257,7 +274,7 @@ class Runtime:
             self.check_current(origin, observed_cursor)
             rule = request.get("when") or {}
             game_conditions.validate_rule(rule, self.driver)
-            if rule.get("event") == "handoff" or "handoff" in (request.get("cancelOn") or ()):
+            if rule.get("event") in ("handoff","local-return") or any(k in ("handoff","local-return") for k in (request.get("cancelOn") or ())):
                 raise ValueError("directed handoff is only a wake event")
             if "branch" in request and (not isinstance(request["branch"], str) or not request["branch"].strip()
                                         or not request.get("react") or not key.rpartition(".")[0]):
@@ -266,8 +283,14 @@ class Runtime:
                     request["react"] and not rule.keys() - {"afterMs"})):
                 raise ValueError("react requires a condition")
             job = Work(key, origin, request, self.clock(), len(self.events))
+            if deadline is not None:
+                # Preserve the original monotonic cut-off across capability
+                # logging, registration, preflight and native queue delays.
+                left = max(0., (deadline-job.queued)*1000)
+                job.request = request = dict(request, expiresMs=min(left, request.get("expiresMs",left)))
             job.registered = next(self.sequence)
             job.plan = game_dispatch.describe(self.driver, request, origin)
+            job.clearance = clearance
             job.observed_cursor = observed_cursor
             job.viewer = viewer
             # An earlier, already identified job is the only valid parent.
@@ -275,6 +298,8 @@ class Runtime:
             # a cycle merely because the writer had not yet run.
             parent = request.get("after")
             job.missing_parent = bool(parent and parent not in self.by_id)
+            if self.delegation and not clearance:
+                self.delegation.direct(job)
             # If a durable intent cannot be recorded, no writer can see this job.
             self.log(
                 "dispatch",
@@ -306,6 +331,8 @@ class Runtime:
                 self.awaiting_observation.append(job)
             self.emit("receipt", key=job.key, status=result.get("status"), tick=self.latest.tick)
         job.completed_cursor = len(self.events)
+        if job.clearance:
+            self.delegation.closed(job)
         # Partial batches can move some members. Do not let a stale branch
         # overwrite any possibly touched member; camera-only work is separate.
         partial_write = (result.get("status") == "partial" and
@@ -406,6 +433,10 @@ class Runtime:
         """An actor can withdraw unsubmitted work on events of its own choosing."""
         if job.withdrawn:
             return job.withdrawn
+        if job.clearance:
+            with self.cv:
+                if reason := job.clearance():
+                    return reason
         if "branch" in job.request:
             first = self.branch_winners.get((job.key.rpartition(".")[0], job.request["branch"]))
             if first and first != job.key:

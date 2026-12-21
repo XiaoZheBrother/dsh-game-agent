@@ -57,6 +57,7 @@ def options(argv=None, *, default_mode="campaign"):
     p.add_argument("--commentary-model", help="Optional separate speech author for --crew only.")
     p.add_argument("--event-driven", action="store_true", help="Wake the active crew on changes and actor watches.")
     p.add_argument("--local-advice-port", type=int, help="Private loopback llama.cpp, GAME_ADVICE_KEY required.")
+    p.add_argument("--local-delegation", action="store_true", help="Offer revocable scoped options to the primary controller. Starts unarmed.")
     p.add_argument("--attention-weights", type=Path, help="Optional local observation-only ranking coefficients.")
     p.add_argument("--base-model", help="Optional separate model for the base role of --crew.")
     p.add_argument("--intel-model", help="Optional separate model for the observer role of --crew.")
@@ -91,6 +92,8 @@ def options(argv=None, *, default_mode="campaign"):
         p.error("event-driven play requires --crew")
     if args.local_advice_port is not None and not args.event_driven:
         p.error("local advice requires --event-driven")
+    if args.local_delegation and args.local_advice_port is None:
+        p.error("local delegation requires --local-advice-port")
     if args.attention_weights and args.local_advice_port is None:
         p.error("attention weights require a local advisor")
     if not args.brief:
@@ -347,6 +350,9 @@ def run_owned(args):
     driven = getattr(args, "event_driven", False)
     port = getattr(args, "local_advice_port", None)
     sidecar_config = None
+    enable_local = getattr(args, "local_delegation", False)
+    if enable_local and port is None:
+        raise ValueError("delegation requires a local model")
     if port is not None:
         if not team_mode or not driven:
             raise ValueError("A local advisor requires event-driven crew mode")
@@ -571,7 +577,8 @@ def run_owned(args):
                 "channel": args.channel,
                 "observationMs": args.sample_ms,
                 "eventDriven": driven,
-                "localAdviceOnly": bool(sidecar_config),
+                "localAdviceOnly": bool(sidecar_config) and not enable_local,
+                "localDelegation": enable_local,
                 "ranking": bool(getattr(args, "attention_weights", None)),
                 "requestPacing": getattr(args, "request_pacing", {}),
                 "sceneFreshMs": args.scene_fresh_ms,
@@ -597,6 +604,11 @@ def run_owned(args):
         voice = host if host else (None if args.no_voice else Narration(root, rt, tools, scene_ms=args.scene_fresh_ms))
         focus.thread.start()
         if team_mode:
+            local_control = None
+            if enable_local:
+                from game_delegation import Delegation
+                from ra2_delegation import Field
+                local_control = Delegation(sidecar_config[0].choose_authorized, Field(driver.actions))
             crew = game_crew.assemble(
                 rt,
                 roles,
@@ -614,6 +626,7 @@ def run_owned(args):
                 resume=bool(binding),
                 request_pacing=getattr(args, "request_pacing", None),
                 event_driven=driven,
+                local_control=local_control,
                 sidecar=Advisory(*sidecar_config, trace) if sidecar_config else None,
             )
             loop = crew.loops["speaker"]

@@ -1,0 +1,424 @@
+"""Match-scoped revocable options for an event-driven controller.
+
+The local model never gets a driver. A release is one letter on an actor-authored
+menu. All changes to the ledger, including withdrawals, share Runtime.cv with
+the one native writer. Only inference runs outside that lock.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from collections import deque
+from copy import deepcopy
+from dataclasses import dataclass, field
+from time import time
+
+import game_conditions
+import game_dispatch
+
+HELP = """本局多一种可选工具。你仍是操作负责人，本地 Qwen 默认只建议。你可以自主授予、收回有限操作权，或一直不授。仅你在答复顶层提交的 delegate 数组有效，可与 steps 一起提交。每项都写 id(自取短名)、when、durationMs(从登记起的有效毫秒)、uses(最多提交几次)、options(允许的动作列表)，可加 intent 表达判断意图。when 用 event 和可选 subject，或用 test(由不成立变为成立，登记时已成立也算)，也可同时指定事件与 test。每次匹配，本地可选其中一个提交、放弃或交回。已下达的新指令优先；localControl 显示仍有效的范围和近期结果。顶层 revoke:[授权名] 收回，["*"] 全收回；同名重授替代旧授权。撤回影响尚未提交的操作。仅限本局，恢复连接后不自动恢复授权。"""
+LETTERS = "ABCDEFGHIJKLMNOP"
+
+
+@dataclass
+class Permit:
+    spec: dict
+    owner: str
+    step: int
+    deadline: float
+    cursor: int
+    bindings: list
+    used: int = 0
+    level: bool = False
+    dropped: set = field(default_factory=set)
+    busy: bool = False
+    key: str | None = None
+    inquiry: Inquiry | None = None
+
+    @property
+    def name(self):
+        return self.spec["id"]
+
+    @property
+    def remaining(self):
+        return self.spec["uses"] - self.used
+
+
+@dataclass
+class Inquiry:
+    permit: Permit
+    sample: object
+    event: dict
+    cursor: int
+    commands: dict
+    changes: dict
+    deadline: float
+    serial: int
+    invalid: set = field(default_factory=set)
+
+
+class Delegation:
+    """Adapter owns facts, scope validation and projection, never the choice."""
+
+    def __init__(self, choose, adapter, *, ttl=4.0):
+        self.choose, self.adapter, self.ttl = choose, adapter, ttl
+        self.instructions = HELP + "\n" + adapter.help
+        self.active, self.changes, self.keys = {}, {}, {}
+        self.history, self.pending = deque(maxlen=4), deque()
+        self.serial = 0
+        self.stopping = False
+        self.worker = threading.Thread(target=self._run, name="local-choice", daemon=True)
+
+    def bind(self, board):
+        rt = board.rt
+        with rt.cv:
+            if rt.delegation or not callable(getattr(rt.driver, "execute_until", None)):
+                raise ValueError("one revocation-aware writer is required")
+            self.board, self.rt = board, rt
+            rt.delegation = board.delegation = self
+
+    def start(self):
+        self.worker.start()
+
+    def close(self):
+        with self.rt.cv:
+            self.stopping = True
+            self.revoke_all("match-end")
+            self.rt.cv.notify_all()
+        if self.worker.ident is not None:
+            self.worker.join(5)
+
+    def _log(self, p, status, *, notice=False, **fields):
+        row = dict(
+            id=p.name,
+            grantStep=p.step,
+            role=p.owner,
+            status=status,
+            at=time(),
+            frame=self.rt.latest.tick,
+            **fields,
+        )
+        self.board.log("local-control", row)
+        self.history.append(
+            {k: row[k] for k in ("id", "grantStep", "status", "frame", "key", "choice", "reason") if k in row}
+        )
+        if notice and not self.rt.end.is_set():
+            self.rt.emit("local-return", to=p.owner, grant=p.name, tick=self.rt.latest.tick, status=status)
+
+    def attribute(self, item):
+        with self.rt.cv:
+            if source := self.keys.get(item["id"]):
+                item["localDecision"] = dict(source)
+
+    def view(self):
+        with self.rt.cv:
+            now = self.rt.clock()
+            active = [
+                dict(
+                    deepcopy(p.spec),
+                    grantStep=p.step,
+                    leftMs=int((p.deadline - now) * 1000),
+                    leftUses=p.remaining,
+                    disabledOptions=sorted(i + 1 for i in p.dropped),
+                )
+                for p in self.active.values()
+                if p.deadline > now and p.remaining
+            ]
+            return dict(active=active, recent=list(self.history))
+
+    def _compile(self, role, spec, origin, step):
+        if not isinstance(spec, dict) or spec.keys() - {"id", "when", "uses", "durationMs", "options", "intent"}:
+            raise ValueError("unknown delegation fields")
+        if not isinstance(spec.get("id"), str) or not re.fullmatch(r"[\w.-]{1,64}", spec["id"]):
+            raise ValueError("missing/invalid delegation id")
+        for name in ("durationMs", "uses"):
+            if type(spec.get(name)) is not int or not 0 < spec[name] <= 86400000:
+                raise ValueError("positive integer required: " + name)
+        if not isinstance(spec.get("intent", ""), str):
+            raise ValueError("invalid delegation intent")
+        rule = spec.get("when")
+        game_conditions.validate_rule(rule, self.rt.driver)
+        if not rule or rule.keys() - {"event", "subject", "test"}:
+            raise ValueError("delegate.when requires a public event or test")
+        if "event" in rule and rule["event"] not in self.adapter.events:
+            raise ValueError("unsupported local event")
+        options = spec.get("options")
+        if not isinstance(options, list) or not 1 <= len(options) <= len(LETTERS):
+            raise ValueError("expected 1..16 specific local options")
+        bindings = [self.adapter.bind(opt, rule, origin, self.rt.latest) for opt in options]
+        return Permit(
+            deepcopy(spec),
+            role.name,
+            step,
+            self.rt.clock() + spec["durationMs"] / 1000,
+            len(self.rt.events),
+            bindings,
+        )
+
+    def update(self, role, answer, origin, step, cursor):
+        with self.rt.cv:
+            if (
+                role.name != self.board.roles.primary
+                or not role.controls
+                or self.stopping
+                or self.board.owner_of(step) != role.name
+                or type(cursor) is not int
+            ):
+                raise ValueError("invalid authority or observation")
+            self.rt.check_current(origin, cursor)
+            revoke, grants = answer.get("revoke", []), answer.get("delegate", [])
+            if not isinstance(revoke, list) or not all(isinstance(i, str) and i for i in revoke):
+                raise ValueError("revoke requires an array of grant names")
+            # A valid withdrawal is not contingent on a valid replacement.
+            self._withdraw(list(self.active) if "*" in revoke else revoke, "revoked", byStep=step)
+            if not isinstance(grants, list):
+                raise ValueError("delegate must be an array")
+            new = [self._compile(role, s, origin, step) for s in grants]
+            if len(set(p.name for p in new)) != len(new):
+                raise ValueError("ambiguous duplicate grant")
+            self._withdraw([p.name for p in new], "replaced", byStep=step)
+            for p in new:
+                self._log(p, "armed", scope=p.spec, session=origin.session, observed=origin.tick, after=p.cursor)
+                self.active[p.name] = p
+            self.rt.cv.notify_all()
+
+    def _drop(self, p, reason, **fields):
+        if self.active.get(p.name) is p:
+            self._withdraw([p.name], reason, **fields)
+
+    def _withdraw(self, names, reason, **fields):
+        removed = [self.active.pop(name) for name in names if name in self.active]
+        # Cancel the native in-flight slot before any synchronous close
+        # or withdrawal journal write, regardless of grant ordering.
+        if keys := {p.key for p in removed if p.key}:
+            self.rt.cancel(keys, reason)
+        for p in removed:
+            self._log(p, reason, **fields)
+
+    def revoke_all(self, reason):
+        self._withdraw(list(self.active), reason)
+
+    def direct(self, job):
+        # A decision being computed may not overwrite a newer command,
+        # even if that command has not reached the engine yet.
+        for claim in job.plan.replaces:
+            self.changes[claim] = job.registered
+        if keys := {
+            p.key
+            for p in self.active.values()
+            if p.key and not self.rt.by_id[p.key].plan.replaces.isdisjoint(job.plan.replaces)
+        }:
+            self.rt.cancel(keys, "direct-order")
+
+    def _condition(self, p, sample):
+        rule = p.spec["when"]
+        return "test" not in rule or game_conditions.matches(rule["test"], self.rt.driver.facts(sample))
+
+    def observe(self, sample, events):
+        """Called only on a new sample. No network, observation or game call here."""
+        for p in list(self.active.values()):
+            try:
+                if self.rt.clock() >= p.deadline:
+                    self._drop(p, "expired")
+                    continue
+                for n, b in enumerate(p.bindings):
+                    if n not in p.dropped and not self.adapter.owned(b, sample):
+                        p.dropped.add(n)
+                        self._log(p, "scope-lost", option=n + 1, notice=True)
+                if len(p.dropped) == len(p.bindings):
+                    self._drop(p, "lost-control")
+                    continue
+                level = self._condition(p, sample)
+                rising, p.level = level and not p.level, level
+                # A selection cannot become valid again by briefly leaving
+                # and re-entering the scene while inference is in flight.
+                if q := p.inquiry:
+                    for letter, (n, command, _) in q.commands.items():
+                        if not level or n in p.dropped or not self.adapter.valid(command, sample):
+                            q.invalid.add(letter)
+                if p.key:
+                    job = self.rt.by_id[p.key]
+                    if reason := job.clearance():
+                        self.rt.cancel({p.key}, reason)
+                rule = p.spec["when"]
+                if "event" in rule:
+                    # The actor chose raw events, not a debounced notification.
+                    matches = [e for e in events if game_conditions.event_matches(e, rule)]
+                else:
+                    matches = [{"kind": "test", "tick": sample.tick}] if rising else []
+                if not matches or not level or p.busy or not p.remaining or self.active.get(p.name) is not p:
+                    continue
+                self._offer(p, sample, matches[0])
+            except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError) as exc:
+                self._drop(p, "scope-error", detail=str(exc)[:140], notice=True)
+
+    def _offer(self, p, sample, event):
+        if "subject" in p.spec["when"]:
+            event = dict(event, ids=[str(p.spec["when"]["subject"])])
+        candidates = {}
+        changes = {}
+        for n, b in enumerate(p.bindings):
+            if n in p.dropped:
+                continue
+            for command in self.adapter.expand(b, event, sample):
+                if len(candidates) >= len(LETTERS):
+                    self._log(p, "ambiguous", notice=True, reason="too many current options")
+                    return
+                if self.board.roles.owner(command) != p.owner:
+                    raise ValueError("invalid action owner")
+                plan = game_dispatch.describe(self.rt.driver, command, sample)
+                if not plan.replaces or plan.pieces:
+                    raise ValueError("local option must be a scoped atomic action")
+                candidates[LETTERS[len(candidates)]] = (n, command, plan.replaces)
+                changes.update({key: self.changes.get(key) for key in plan.replaces})
+        if not candidates:
+            self._log(p, "unavailable", event=event, notice=True)
+            return
+        self.serial += 1
+        p.busy = True
+        q = Inquiry(
+            p,
+            sample,
+            event,
+            len(self.rt.events),
+            candidates,
+            changes,
+            min(p.deadline, sample.clock + self.ttl),
+            self.serial,
+        )
+        p.inquiry = q
+        self.pending.append(q)
+        self._log(p, "offered", question=q.serial, event=event)
+        self.rt.cv.notify_all()
+
+    def _stale(self, q):
+        p, rt = q.permit, self.rt
+        if self.stopping or rt.end.is_set() or q.sample.session != rt.latest.session:
+            return "session-ended"
+        if self.active.get(p.name) is not p or q.cursor < rt.priority_after:
+            return "no-longer-authorized"
+        now = rt.clock()
+        if now >= q.deadline or now - rt.latest.clock > 1.6:
+            return "expired"
+        if len(q.invalid) == len(q.commands) or not self._condition(p, rt.latest):
+            return "condition-changed"
+        return None
+
+    def _check(self, q, entry):
+        n, command, claims = entry
+        if reason := self._stale(q):
+            return reason
+        if (
+            n in q.permit.dropped
+            or any(q.commands[k] is entry for k in q.invalid)
+            or not self.adapter.valid(command, self.rt.latest)
+        ):
+            return "invalid-scope"
+        if any(self.changes.get(k) != q.changes[k] for k in claims):
+            return "direct-order"
+        for job in [*self.rt.pending, self.rt.active]:
+            if job is None or job.key == q.permit.key or claims.isdisjoint(job.plan.replaces):
+                continue
+            # Even a dormant actor branch outranks a delegated choice. A
+            # submitted local order must never expire its predecessor.
+            return "conflicting-order"
+        if any((prev := self.rt.last_change.get(k)) and prev.completed_cursor > q.cursor for k in claims):
+            return "newer-action"
+        return None
+
+    def _settle(self, q, selected, packet, ms):
+        p, rt = q.permit, self.rt
+        extra = dict(question=q.serial, choice=selected, packet=packet, elapsedMs=ms, sourceFrame=q.sample.tick)
+        if reason := self._stale(q):
+            self._log(p, "ignored", reason=reason, **extra)
+            return
+        if selected in ("X", "Y"):
+            self._log(p, "pass" if selected == "X" else "returned", notice=selected == "Y", **extra)
+            return
+        if selected not in q.commands or p.remaining <= 0:
+            raise ValueError("unknown or exhausted option")
+        entry = q.commands[selected]
+        if reason := self._check(q, entry):
+            self._log(p, "ignored", reason=reason, notice=True, **extra)
+            return
+        n, request, _ = entry
+        source = dict(id=p.name, grantStep=p.step, question=q.serial, option=n + 1, trigger=q.event.get("index"))
+        command = dict(deepcopy(request), delegated=source, expiresMs=max(0, (q.deadline - rt.clock()) * 1000))
+        if "test" in p.spec["when"]:
+            command["when"] = {"test": p.spec["when"]["test"]}
+        step = self.board.allocate(p.owner, q.sample, phase="local")
+        key = f"{step}.1"
+        self._log(p, "selected", key=key, **extra)
+        rt.enqueue(
+            key,
+            command,
+            q.sample,
+            observed_cursor=q.cursor,
+            clearance=lambda: self._check(q, entry),
+            deadline=q.deadline,
+        )
+        p.key = key
+        self.keys[key] = source
+        p.used += 1
+        for claim in entry[2]:
+            # Other concurrent local requests cannot undo this one.
+            self.changes[claim] = q.changes[claim] = rt.by_id[key].registered
+        self._log(p, "queued", key=key, question=q.serial, choice=selected)
+
+    def closed(self, job):
+        source = self.keys[job.key]
+        p = self.active.get(source["id"])
+        if p and p.key == job.key:
+            p.key = None
+            p.busy = False
+            p.inquiry = None
+            if not p.remaining:
+                self._drop(p, "exhausted")
+        self.board.log(
+            "local-control",
+            dict(source, at=time(), frame=self.rt.latest.tick, key=job.key, status="receipt", receipt=job.receipt),
+        )
+
+    def resolve(self, q):
+        rt, p = self.rt, q.permit
+        start = rt.clock()
+        packet = None
+        try:
+            with rt.cv:
+                if reason := self._stale(q):
+                    self._log(p, "ignored", reason=reason, question=q.serial)
+                    return
+            packet = dict(
+                intent=p.spec.get("intent", ""),
+                event={k: q.event[k] for k in ("kind", "ids", "tick") if k in q.event},
+                options={k: deepcopy(cmd["params"]) for k, (_, cmd, _) in q.commands.items()},
+            )
+            packet["observation"] = self.adapter.project(q.sample, packet)
+            selected = self.choose(deepcopy(packet))
+            with rt.cv:
+                self._settle(q, selected, packet, round((rt.clock() - start) * 1000, 2))
+        except Exception as exc:  # No retry or new command on unavailable or malformed local inference.
+            with rt.cv:
+                self._log(
+                    p,
+                    "failed",
+                    question=q.serial,
+                    packet=packet,
+                    reason=type(exc).__name__,
+                    notice=self.active.get(p.name) is p,
+                )
+        finally:
+            with rt.cv:
+                if not p.key and p.inquiry is q:
+                    p.busy = False
+                    p.inquiry = None
+
+    def _run(self):
+        while True:
+            with self.rt.cv:
+                self.rt.cv.wait_for(lambda: self.pending or self.stopping or self.rt.end.is_set())
+                if self.stopping or self.rt.end.is_set():
+                    return
+                q = self.pending.popleft()
+            self.resolve(q)

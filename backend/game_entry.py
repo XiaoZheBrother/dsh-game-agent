@@ -20,6 +20,8 @@ CORE = (
     "game_crew",
     "game_attention",
     "game_local_advice",
+    "game_delegation",
+    "ra2_delegation",
     "ra2_attention",
     "game_admission",
     "ra2_crew",
