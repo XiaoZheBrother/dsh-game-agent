@@ -10,6 +10,8 @@ BACKEND = Path(__file__).resolve().parent
 ENGINE = "realtime-v2"
 CORE = (
     "game_conditions",
+    "game_control",
+    "ra2_selection",
     "game_dispatch",
     "game_realtime",
     "game_loop",
@@ -34,7 +36,9 @@ def identity(folder=BACKEND):
     folder = Path(folder).resolve()
     digest = hashlib.sha256()
     paths = sorted(p for p in folder.glob("*.py") if not p.name.startswith("test_"))
-    paths.extend((folder.parent / "adapters" / "ra2" / "control-worker.mjs",))
+    adapter = folder.parent / "adapters" / "ra2"
+    paths.append(adapter / "control-worker.mjs")
+    paths.extend(sorted(adapter.glob("player-*.mjs")))
     for path in paths:
         digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return {"engine": ENGINE, "backend": str(folder), "digest": digest.hexdigest()}

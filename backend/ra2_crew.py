@@ -42,7 +42,7 @@ def action_owner(params):
 
 def owner(request):
     method, params = request["method"], request.get("params", {})
-    if method in ("look", "garrison", "evacuate", "repair-bridge", "route"):
+    if method in ("look", "check-control", "garrison", "evacuate", "repair-bridge", "route"):
         return "front"
     if method in ("set-primary", "check-placement"):
         return "base"

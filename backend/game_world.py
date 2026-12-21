@@ -146,7 +146,16 @@ def attribution(previous, current, result):
 
     before = {str(x["id"]): x for x in rows(previous.get("owned"))}
     after = {str(x["id"]): x for x in rows(current.get("owned"))}
+    extra = {}
+    if result.get("via") == "player-ui" and result.get("status") == "submitted":
+        from game_control import still_visible
+
+        old = {str(x["id"]): x for x in rows(previous.get("entities"))}
+        now = {str(x["id"]): x for x in rows(current.get("entities"))}
+        found = still_visible(old, now, result["selected"])
+        extra["selectedLater"] = [[i, found.get(i, {}).get("cell")] for i in result["selected"]]
     return {
+        **extra,
         "submission": result.get("status"),
         "frame": [previous.get("frame"), current.get("frame")],
         "cash": [previous.get("cash"), current.get("cash")],

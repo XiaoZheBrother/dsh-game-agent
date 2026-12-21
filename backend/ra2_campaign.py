@@ -2,15 +2,16 @@
 
 import argparse
 import hashlib
-import game_entry
-import game_dispatch
-import game_conditions
 import json
 import sys
 import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import game_conditions
+import game_dispatch
+import game_entry
+import ra2_selection
 from game_narration import DEFAULT_SCENE_MS
 from game_realtime import Runtime, atomic, check_journal, compact, exclusive_output
 from game_session_log import (
@@ -22,10 +23,10 @@ from game_session_log import (
     step_history,
     summarize,
 )
+from ra2_travel import EVENTS, TRAVEL_TOOLS, expand_steps
 from ra2_viewer import collect as collect_viewer_trials
 from ra2_viewer import review_by_owner
 from viewer_learning import ViewerLearning
-from ra2_travel import TRAVEL_TOOLS, expand_steps, EVENTS
 
 
 def options(argv=None, *, default_mode="campaign"):
@@ -317,7 +318,7 @@ def run_owned(args):
     from game_match_actor import ActorTurn
     from game_narration import Narration
     from game_senses import Follow, PlayerEyes
-    from ra2_realtime import Ra2, geometry, snapshot
+    from ra2_realtime import Ra2, snapshot
 
     root = args.output.resolve()
     root.mkdir(exist_ok=True, parents=True)
@@ -377,7 +378,7 @@ def run_owned(args):
     eyes = PlayerEyes(
         rt, lambda: driver.optics.image(driver.page), root / "决策画面", trace, ocr=args.ocr
     )
-    focus = Follow(rt, geometry)
+    focus = Follow(rt, driver.focus)
     handle = voice = advisor = planning_actor = None
     extras, crew = {}, None
     try:
@@ -449,6 +450,8 @@ def run_owned(args):
                 persona + "\n本局任务信息\n" + args.brief + "\n过去的记录\n" + compact(memory)
                 + book.intro()
             )
+            if driver.player_ui:
+                advice_context += ra2_selection.MANUAL
             advice_context += "\n" + (
                 "当前可见数据 mine 行为 [ID,类型,x,y,生命,状态,可见]，inViewOthers 行为 [ID,类型,所有者,关系,x,y]。"
                 "历史观察 recentlySeen 的 fact 沿用 inViewOthers 列顺序。"
@@ -509,6 +512,9 @@ def run_owned(args):
                 + "\n过往记录，不能当成本局现状\n"
                 + compact(memory)
             )
+        if driver.player_ui:
+            intro += ra2_selection.MANUAL
+            tools.manual += ra2_selection.MANUAL
         if mode=="skirmish":
             intro = intro.replace("本关原生游戏简报","本局游戏信息").replace("本关原生简报","本局游戏信息")
         if host:

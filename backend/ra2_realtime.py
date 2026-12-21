@@ -1,8 +1,8 @@
 """RA2 player-level driver. The observer never moves the camera or dispatches."""
 
 import base64
-import game_conditions
 import json
+import os
 import queue
 import re
 import shutil
@@ -13,13 +13,16 @@ import uuid
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
+import game_conditions
+import ra2_selection
+import ra2_travel
 from game_adapter import Ra2Adapter
-from game_dispatch import Plan
 from game_context import receipt_summary, rows
+from game_control import still_visible
+from game_dispatch import Plan
 from game_placement import Placement
 from game_realtime import Sample, compact
 from game_world import SpatialHistory, xy
-import ra2_travel
 from ra2_building import building_interaction
 from terra_game_events import FACTORIES, factory_candidates, production_batch
 
@@ -77,6 +80,7 @@ class Writer:
         self.stopped = threading.Event()
         self.guard = threading.Lock()
         self.active_cancel = None
+        self.ui_owner = None
         self.permit = (root / f".writer-{uuid.uuid4().hex}").resolve()
         cmd = [
             shutil.which("node"),
@@ -104,6 +108,14 @@ class Writer:
             self.permit.touch(exist_ok=False)
             if not self.get(20).get("ready"):
                 raise RuntimeError("control helper did not start")
+            route = root / ".player-ui"
+            if os.environ.get("DSH_RA2_PLAYER_UI") == "1" and route.is_file():
+                if json.loads(route.read_text("utf8"))["channel"] != channel:
+                    raise RuntimeError("different recorder channel")
+                owner = root / ".player-writer"
+                with owner.open("x", encoding="utf8") as out:
+                    self.ui_owner = owner
+                    out.write(compact({"writer":self.permit.name, "pid":os.getpid(), "helper":self.pipe.pid}))
         except Exception:
             self.close()
             raise
@@ -121,7 +133,7 @@ class Writer:
             raise ConnectionError("lost local control helper")
         return json.loads(line)
 
-    def call(self, session, method, params, deadline_ms=None, *, still_current=None):
+    def call(self, session, method, params, deadline_ms=None, *, still_current=None, review=None):
         if self.stopped.is_set():
             return {"status": "not-sent", "reason": "session finished"}
         rid = str(uuid.uuid4())
@@ -148,6 +160,15 @@ class Writer:
             reply = self.get(120)
             if reply.get("id") != rid:
                 raise ConnectionError("command reply ID mismatch")
+            if method == "player-order" and "reviewFrame" in reply:
+                ok = review is not None and not self.stopped.is_set() and review(reply["reviewFrame"])
+                if still_current is not None and not still_current():
+                    ok = False
+                self.pipe.stdin.write(compact({"id":rid, "approved":bool(ok)}) + "\n")
+                self.pipe.stdin.flush()
+                reply = self.get(25)
+                if reply.get("id") != rid:
+                    raise ConnectionError("UI confirmation ID mismatch")
             return reply["result"]
         except BaseException:
             self.stop_writing()
@@ -189,6 +210,9 @@ class Writer:
             self.pipe.wait(4)
         finally:
             self.pipe.stdout.close()
+            owner = getattr(self, "ui_owner", None)
+            if owner and owner.is_file() and json.loads(owner.read_text("utf8"))["writer"] == self.permit.name:
+                owner.unlink()
 
 
 def indexes(view):
@@ -245,9 +269,10 @@ def changes(a, b):
         yield {"kind": "first-location", "units": nearby}
 
 
-def geometry(ids, view):
-    owned, _ = indexes(view)
-    pts = [owned[str(i)]["cell"] for i in ids if str(i) in owned]
+def geometry(ids, view, include_visible=False):
+    owned, visible = indexes(view)
+    known = visible | owned if include_visible else owned
+    pts = [known[str(i)]["cell"] for i in ids if str(i) in known]
     if not pts:
         return None
     mid = {k: sum(x[k] for x in pts) / len(pts) for k in ("x", "y")}
@@ -407,6 +432,18 @@ class Ra2:
     positions = staticmethod(ra2_travel.positions)
     distance_to = staticmethod(ra2_travel.distance_to)
 
+    def focus(self, ids, view):
+        return geometry(ids, view, getattr(self, "player_ui", False))
+
+    @staticmethod
+    def tracked_positions(work, sample, positions):
+        if work.receipt.get("via") != "player-ui":
+            return positions
+        prior = indexes(work.origin.world)[1]
+        current = indexes(sample.world)[1]
+        found = still_visible(prior, current, work.receipt["selected"])
+        return {k: xy(e) for k, e in found.items()}
+
     @staticmethod
     def arrival_condition(movement, rule):
         if rule.keys() & {"units", "arrived", "radius"}:
@@ -416,6 +453,7 @@ class Ra2:
 
     def __init__(self, root, skill, channel, port, log, expected_session=None, *, adapter=None):
         self.root, self.log = root, log
+        self.player_ui = os.environ.get("DSH_RA2_PLAYER_UI") == "1" and (root / ".player-ui").is_file()
         if adapter is not None and (adapter.channel != channel or adapter.skill != skill.resolve()
                                     or adapter.claim.closed):
             raise RuntimeError("Game channel ownership changed")
@@ -444,11 +482,12 @@ class Ra2:
     def withdraw_current(self):
         self.writer.withdraw_current()
 
-    def _write(self, session, method, params, remaining_ms):
+    def _write(self, session, method, params, remaining_ms, *, review=None):
+        extra = {"review": review} if review else {}
         if getattr(self, "stopped", False):
             return {"status": "not-sent", "reason": "session finished"}
         if remaining_ms is None:
-            return self.writer.call(session, method, params)
+            return self.writer.call(session, method, params, **extra)
         remaining = remaining_ms()
         if remaining is not None and remaining <= 0:
             return {"status": "not-sent", "reason": "expired"}
@@ -459,7 +498,7 @@ class Ra2:
 
         return self.writer.call(session, method, params,
                                 deadline_ms=None if remaining is None else time.time()*1000+remaining,
-                                still_current=current)
+                                still_current=current, **extra)
 
     def close(self):
         try:
@@ -574,10 +613,11 @@ class Ra2:
             return False
         if "arrived" in rule:
             dest = rule["arrived"]
+            known = visible | own if getattr(self, "player_ui", False) else own
             ids = list(map(str, rule["units"]))
             if not ids or not all(
-                i in own
-                and max(abs(own[i]["cell"][k] - dest[k]) for k in ("x", "y"))
+                i in known
+                and max(abs(known[i]["cell"][k] - dest[k]) for k in ("x", "y"))
                 <= float(rule.get("radius", 0))
                 for i in ids
             ):
@@ -600,6 +640,7 @@ class Ra2:
                 "look",
                 "place-building",
                 "check-placement",
+                "check-control",
                 "garrison",
                 "repair-bridge",
                 "evacuate",
@@ -622,6 +663,16 @@ class Ra2:
             ):
                 return {"status": "not-sent", "reason": "condition no longer holds"}
             own, visible = indexes(v)
+            if getattr(self, "player_ui", False) and method in ("act", "order-group", "batch"):
+                old_owned, old_visible = indexes(origin.world)
+                then, now = old_visible | old_owned, visible | own
+                for order in (p["orders"] if method == "batch" else [p]):
+                    keys = ra2_travel.subjects(order)
+                    if "target" in order:
+                        keys.add(order["target"])
+                    known = keys & then.keys()
+                    if known and len(still_visible(then, now, known)) != len(known):
+                        raise ValueError("subject or target changed since the decision")
             if method in ("act", "order-group", "batch"):
                 orders = p["orders"] if method == "batch" else [p]
                 for i, order in enumerate(orders):
@@ -639,9 +690,9 @@ class Ra2:
                 p = {"cell": {"x": p["x"], "y": p["y"]}, "settle": p.get("settle", False)}
             if method == "camera-follow":
                 ids = p.get("units", [])
-                point = geometry(ids, v)
+                point = self.focus(ids, v)
                 if not point:
-                    raise ValueError("no selected unit on roster")
+                    raise ValueError("no selected unit position available")
                 method, p = "look", {"cell": point}
             if method == "look" and not p.pop("settle", False):
                 # Standalone pan needs a real native receipt, not five seconds of
@@ -705,6 +756,17 @@ class Ra2:
                     {"x": c[0], "y": c[1]} if isinstance(c, list) and len(c) == 2 else c for c in p["cells"]
                 ]
             blocked = validate_targets(v, method, p)
+            if method == "check-control" or (
+                blocked and blocked.get("missing") and getattr(self, "player_ui", False)
+                and method == request["method"] and not interactions
+                and any(i not in own for i in blocked["missing"])
+            ):
+                if not getattr(self, "player_ui", False):
+                    raise ValueError("no dedicated player UI attached")
+                if self.page is None or origin.session != self.session:
+                    raise ValueError("no bound player page")
+                spec = ra2_selection.attempt(method, p, origin.world, v, indexes(origin.world)[1], visible)
+                method, p, blocked = "player-order", dict(spec, pageId=self.page), None
             if blocked:
                 if focus:
                     return {
@@ -720,8 +782,27 @@ class Ra2:
                 "reason": str(exc)[:240],
                 "focus": focus,
             }
+        def review(frame):
+            # Selection and camera settling can span many frames. Do not release
+            # a stale conditional order, even if every bar is still lit.
+            view = self.check.read("observe")
+            if (view.get("sessionId") != origin.session or type(frame) is not int
+                    or view.get("frame", -1) < frame or view.get("player") != p["player"]):
+                return False
+            if request.get("when") and not self.ready(
+                request["when"], Sample(origin.session, view["frame"], view)
+            ):
+                return False
+            requested = [s["id"] for s in p["subjects"]]
+            if p.get("target"):
+                requested.append(p["target"]["id"])
+            return len(still_visible(visible, indexes(view)[1], requested)) == len(requested)
+
         try:
-            result = self._write(origin.session, method, p, remaining_ms)
+            if method == "player-order":
+                result = self._write(origin.session, method, p, remaining_ms, review=review)
+            else:
+                result = self._write(origin.session, method, p, remaining_ms)
         except (OSError, queue.Empty, KeyError, ValueError, TypeError, RuntimeError) as exc:
             return {"status": "unknown", "focus": focus, "reason": str(exc)[:240]}
         if focus:
@@ -736,4 +817,7 @@ class Ra2:
             result.update(verified=False, requestedFactory=k)
         if interactions:
             result = dict(result, verified=False, requestedInteractions=interactions)
-        return dict(receipt_summary(result), checkedFrame=v["frame"])
+        checked = v["frame"]
+        if method == "player-order":
+            checked = max(checked, result.get("selectionFrame", 0), result.get("clickFrame", 0))
+        return dict(receipt_summary(result), checkedFrame=checked)

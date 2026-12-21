@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { appendFileSync, existsSync } from 'node:fs';
+import { submitPlayerOrder } from './player-link.mjs';
 
 const [scripts, channel, port, journal, permit] = process.argv.slice(2);
 const load = name => import(pathToFileURL(resolve(scripts, name + '.ts')).href);
@@ -88,6 +89,7 @@ client.request = async function (method, params) {
 };
 
 async function perform(action, p, emit) {
+  if (action === 'player-order') return submitPlayerOrder({req,channel,permit,client,canWrite,approve});
   const args = {...p, sessionId:session};
   if (action === 'pan') {
     const receipt = await client.command('camera', p, session);
@@ -116,8 +118,17 @@ async function perform(action, p, emit) {
   return {status:'submitted',...receipt};
 }
 const reply = value => process.stdout.write(JSON.stringify(value)+'\n');
+const input=createInterface({input:process.stdin,crlfDelay:Infinity})[Symbol.asyncIterator]();
+async function approve(reviewFrame) {
+  if(!canWrite())return false;
+  reply({id:req.id,reviewFrame});
+  const line=await input.next();
+  if(line.done)return false;
+  const validation=JSON.parse(line.value);
+  return validation.id===req.id && validation.approved===true && canWrite();
+}
 reply({ready:true});
-for await (const line of createInterface({input:process.stdin,crlfDelay:Infinity})) {
+for await (const line of input) {
   const events=[];
   settled=[];
   let result;

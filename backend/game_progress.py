@@ -62,11 +62,15 @@ class Progress:
     def replaced(self, work):
         return any(self.latest_by_member.get(uid) != work.key for uid in work.movement_members)
 
+    def _tracked(self, work, sample, positions):
+        check = getattr(self.driver, "tracked_positions", None)
+        return check(work, sample, positions) if check else positions
+
     def still_there(self, work, sample):
         move = work.movement
         if not move or self.replaced(work):
             return False
-        positions = self.driver.positions(sample)
+        positions = self._tracked(work, sample, self.driver.positions(sample))
         return set(move.members).issubset(positions) and self.driver.distance_to(
             move, tuple(positions[uid] for uid in move.members)
         ) <= move.tolerance
@@ -86,11 +90,12 @@ class Progress:
             if sample.tick <= work.last_known_tick:
                 continue
             move = track.movement
-            if not set(move.members).issubset(positions):
-                self.remove(key, "member no longer on roster")
+            known = self._tracked(work, sample, positions)
+            if not set(move.members).issubset(known):
+                self.remove(key, "member position no longer verifiable")
                 emit("progress-changed", key=key, tick=sample.tick, reason=work.progress_end)
                 continue
-            cells = tuple(positions[uid] for uid in move.members)
+            cells = tuple(known[uid] for uid in move.members)
             if track.cells != cells:
                 track.unchanged = sample.clock
                 track.cells = cells
