@@ -12,6 +12,7 @@ from pathlib import Path
 import game_conditions
 import game_dispatch
 import game_entry
+import game_response_review
 import ra2_attention
 import ra2_selection
 from game_narration import DEFAULT_SCENE_MS
@@ -25,7 +26,7 @@ from game_session_log import (
     step_history,
     summarize,
 )
-from ra2_travel import EVENTS, TRAVEL_TOOLS, expand_steps
+from ra2_travel import EVENTS, TRAVEL_TOOLS, expand_steps, subjects
 from ra2_viewer import collect as collect_viewer_trials
 from ra2_viewer import review_by_owner
 from viewer_learning import ViewerLearning
@@ -469,6 +470,8 @@ def run_owned(args):
         book = ViewerLearning("红警2", sample.session, folder=root, home=getattr(args,"viewer_home",None), resume=bool(binding))
         tools.viewer_book = book
         shared_book = None
+        if sidecar_config:
+            sidecar_config[1].actions = set(driver.actions)
         if sidecar_config and getattr(args, "local_experience", False):
             from game_local_memory import LocalBook
             if book.home:
@@ -631,7 +634,7 @@ def run_owned(args):
             if enable_local:
                 from game_delegation import Delegation
                 from ra2_delegation import Field
-                local_control = Delegation(sidecar_config[0].choose_authorized, Field(driver.actions))
+                local_control = Delegation(sidecar_config[0].choose_authorized, Field(driver.actions), book=tools.local_book)
             crew = game_crew.assemble(
                 rt,
                 roles,
@@ -743,6 +746,34 @@ def run_owned(args):
             review_by_owner(book, crew, rt.latest, trace)
             if voice and not host and loop.said:
                 voice.finish_recording(70)
+            if crew and sidecar_config:
+                try:
+                    from game_local_memory import remember_cases
+                    evidence = game_response_review.collect(
+                        root, sample.session, incidents={"damage"}, left="roster-left",
+                        subjects=lambda req: subjects(req.get("params", {}))
+                        if req.get("method") in ("act", "order-group", "garrison", "repair-bridge") else (),
+                    )
+                    evidence["shown"] = game_response_review.examples(evidence)
+                    tested = game_response_review.trials(shared_book, book.game, tools.local_book, sample.session, root)
+                    atomic(root / "应变复盘证据.json", dict(evidence, tested=tested))
+                    if evidence["shown"] or tested:
+                        controller = crew.loops[crew.board.roles.primary]
+                        view = game_response_review.reflect(
+                            controller, rt.latest, rt.result, evidence["shown"], tested, parse_choice, compact
+                        )
+                        note = dict(session=sample.session, native=rt.result, thread=controller.actor.thread,
+                                    reflection=view, responseCases=evidence["shown"], trials=list(tested))
+                        atomic(root / "应变自主复盘.json", note)
+                        event_id = store.record(mode+"-response-review", note)
+                        if shared_book:
+                            records = remember_cases(shared_book, book.game, mode, event_id, note, evidence)
+                            revisions = game_response_review.review_previous(
+                                shared_book, book.game, sample.session, event_id, tested, view.get("checks"))
+                            trace("local-memory", dict(session=sample.session, status="response-review",
+                                                       results=records, revisions=revisions))
+                except Exception as exc:  # Optional, after native settlement and voice finalization.
+                    trace("errors", {"phase":"response-review","error":type(exc).__name__, "detail":str(exc)[:140]})
     finally:
         rt.finish()
         if host:

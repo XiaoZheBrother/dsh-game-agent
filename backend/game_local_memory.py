@@ -33,6 +33,44 @@ def _review_id(game, session):
     return "match-note-" + hashlib.sha256(json.dumps([game, session]).encode()).hexdigest()[:32]
 
 
+def _case_id(game, session, ref):
+    return "response-note-" + hashlib.sha256(json.dumps([game, session, ref]).encode()).hexdigest()[:32]
+
+
+def remember_cases(database, game, mode, event_id, row, evidence):
+    """Only the player's own optional hypotheses about cases shown in this completed match."""
+    if (not event_id or not game or not _native(row) or evidence.get("session") != row["session"]
+            or not Path(database).is_file()):
+        return []
+    from game_experience import GameExperience
+    choices = row["reflection"].get("lessons")
+    if not isinstance(choices, list):
+        return []
+    shown = {c["case"]: c for c in evidence["shown"]}
+    if len(shown) != len(evidence["shown"]):
+        return []
+    saved = []
+    for item in choices:
+        if not isinstance(item, dict) or not all(_text(item.get(k)) for k in ("case", "when", "claim", "expect")):
+            continue
+        ref = item["case"]
+        case = shown.pop(ref, None)
+        if not case:
+            continue
+        key = _case_id(game, row["session"], ref)
+        source = "game-event:" + str(event_id)
+        note = {k: item[k] for k in ("when", "claim", "expect")}
+        from game_task_rules import probe_of
+        if fingerprint := probe_of(item.get("probe")):
+            note["probe"] = fingerprint
+        note.update(tags=[mode, "应变", case["kind"]],
+                    origin=dict(type="response-review", mode=mode, session=row["session"],
+                                event=event_id, case=case, native=row["native"]))
+        added = GameExperience(database).record(game, key, source, "candidate", note, only_new=True)
+        saved.append(dict(id=key, source=source, case=ref, added=added, verdict="candidate"))
+    return saved
+
+
 def _native(row):
     session, result = row.get("session"), row.get("native")
     review = row.get("reflection")
@@ -83,13 +121,14 @@ class Card:
     cues: frozenset
     verified: bool
     trigger: str
+    probe: str | None = None
 
 
 def _clean(value):
     return re.sub(r"[\(（]?\s*-?\d+\s*[,，]\s*-?\d+\s*[\)）]?|[A-Za-z_-]*[0-9]{3,}[A-Za-z0-9_-]*", "…", _text(value))
 
 
-def _card(key, source, kind, text, condition="", *, verified=False, direct=False):
+def _card(key, source, kind, text, condition="", *, verified=False, direct=False, probe=None):
     if not _text(text) or not key or not source:
         return None
     # Only a complete machine event name can match live control. Free text
@@ -100,7 +139,7 @@ def _card(key, source, kind, text, condition="", *, verified=False, direct=False
     cues = _terms(condition or claim)
     if not cues or len(phrase) > 200:
         return None
-    return Card(key, source, kind, phrase, frozenset(cues), verified, trigger)
+    return Card(key, source, kind, phrase, frozenset(cues), verified, trigger, probe)
 
 
 def _tested(card, parent, parent_state, prior):
@@ -119,11 +158,11 @@ def _tested(card, parent, parent_state, prior):
         and isinstance(before, dict)
         and not before.get("retired")
         and not before.get("supersededBy")
-        and all(before.get(k) == card.get(k) for k in ("claim", "when", "expect", "tags", "origin"))
+        and all(before.get(k) == card.get(k) for k in ("claim", "when", "expect", "tags", "origin", "probe"))
     )
 
 
-def _shared(path, game, seen, viewers):
+def _shared(path, game, seen, viewers, session=None):
     """Filter latest version first. A retired, revised or invalid row shadows all ancestors."""
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.35)) as db:
         # A retired note older than the working set still shadows the legacy event.
@@ -164,6 +203,19 @@ def _shared(path, game, seen, viewers):
             continue
         origin = c.get("origin") or {}
         if not isinstance(origin, dict) or origin.get("type") == "viewer-comment":
+            continue
+        if key.startswith("response-note-") or origin.get("type") == "response-review":
+            match = origin.get("session")
+            case = origin.get("case")
+            if (not match or match == session or not isinstance(case, dict)
+                    or origin.get("type") != "response-review" or not isinstance(case.get("case"), str)
+                    or key != _case_id(game, match, case["case"])):
+                continue
+            if ((verdict == "candidate" and origin.get("event") and source == "game-event:" + str(origin["event"]))
+                    or verdict in ("inconclusive", "revise") and source.startswith("response-review:")):
+                yield _card(key, source, "本人应变假设，待验证", c.get("claim"), c.get("when"), probe=c.get("probe"))
+            elif verdict == "keep" and _tested(c, previous, state, prior):
+                yield _card(key, source, "本人应变复核", c.get("claim"), c.get("when"), verified=True, probe=c.get("probe"))
             continue
         if verdict == "keep" and _text(c.get("when")) and _tested(c, previous, state, prior):
             note = key.startswith("match-note-") or origin.get("type") == "game-reflection"
@@ -239,7 +291,7 @@ class LocalBook:
                 warnings.append(name + ":" + type(exc).__name__)
 
         if before is None and database and Path(database).is_file():
-            collect("book", _shared(Path(database), game, seen, {x["id"]: x for x in viewers}))
+            collect("book", _shared(Path(database), game, seen, {x["id"]: x for x in viewers}, session))
         if store:
             if before is None:
                 collect("lessons", _supported(store))
@@ -295,6 +347,7 @@ class LocalBook:
                             "matched": sorted(overlap)[:8],
                             "verified": card.verified,
                             "text": f"{card.kind}：{card.phrase}",
+                            **({"probe": json.loads(card.probe)} if card.probe and not control else {}),
                         },
                         rank,
                     )

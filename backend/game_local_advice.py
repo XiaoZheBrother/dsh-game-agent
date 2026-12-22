@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from game_attention import Edges
 from game_local_ballot import attention, authorization
+import game_proposal
 
 OPTIONS = {
     "1": "当前意图可能仍适用",
@@ -85,6 +86,19 @@ class LocalChoice:
     def __call__(self, packet):
         if not packet["candidates"]:
             return "X"
+        if "brief" in packet:
+            deadline = time.monotonic() + self.timeout
+            recalls = self.memory.recall(packet, control=False) if self.memory is not None else ()
+            with self._slot(False, deadline):
+                def pick(*args):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("advice expired")
+                    return self._pick(*args, timeout=remaining)
+                value = game_proposal.ask(packet, pick, recalls)
+                if time.monotonic() > deadline:
+                    raise TimeoutError("advice expired")
+                return value
         return self._vote(attention(packet), packet, control=False)
 
     def choose_authorized(self, packet):
@@ -132,16 +146,20 @@ class Question:
     at: float
     clock: float
     packet: dict
+    topic: str = ""
+    urgent: bool = False
 
 
 class Advisory:
-    """A one-element, latest-only mailbox on an entirely separate model worker."""
+    """One latest question per subject, with bounded lifetimes and a separate inference worker."""
 
     def __init__(self, choose, adapter, log, ttl=4.0):
         self.choose, self.adapter, self.log = choose, adapter, log
         self.ttl = ttl
         self.cv = threading.Condition()
-        self.ranked = self.pending = self.answer = None
+        self.ranked = None
+        self.pending, self.answers, self.versions = {}, {}, {}
+        self.considering = None
         self.stop = threading.Event()
         self.serial = 0
         self.workers = []
@@ -162,6 +180,43 @@ class Advisory:
         for worker in self.workers:
             worker.join(4)
 
+    def offer(self, sample, packet, topic="", urgent=False):
+        with self.cv:
+            self.serial += 1
+            replaced = self.pending.pop(topic, None)
+            self.answers.pop(topic, None)
+            self.versions[topic] = self.serial
+            self.pending[topic] = Question(
+                self.serial, sample.session, sample.tick, sample.at, sample.clock, packet, topic, urgent
+            )
+            self.cv.notify()
+        if replaced:
+            self.log("local-advice", {"id": replaced.serial, "frame": replaced.frame, "status": "coalesced"})
+
+    def invalidate(self, sample):
+        with self.cv:
+            def invalid(job):
+                if sample.clock - job.clock > self.ttl or job.session != sample.session:
+                    return True
+                if brief := job.packet.get("brief"):
+                    return (not self.adapter.valid(job.packet["candidates"][brief["for"]], sample)
+                            or not self._references_valid(job, sample))
+                return False
+            if (job := self.considering) and invalid(job) and self.versions.get(job.topic) == job.serial:
+                self.versions.pop(job.topic)
+            for topic, (job, entry, _) in list(self.answers.items()):
+                if invalid(job) or not self.adapter.valid(entry, sample):
+                    self.answers.pop(topic)
+            for topic, job in list(self.pending.items()):
+                if invalid(job):
+                    self.pending.pop(topic)
+                    self.versions.pop(topic, None)
+                    self.log("local-advice", {"id": job.serial, "frame": job.frame, "status": "expired"})
+
+    def _references_valid(self, job, sample):
+        return (not hasattr(self.adapter, "references_valid")
+                or self.adapter.references_valid(job.packet.get("brief", {}), sample))
+
     def observe(self):
         cursor = 0
         sample = None
@@ -176,24 +231,26 @@ class Advisory:
             try:
                 updates = [e for e in events if edges.new(e)]
                 ranking, candidates = self.adapter.observe(sample, updates)
+                self.invalidate(sample)
                 if ranking is not None:
                     with self.cv:
                         self.ranked = sample.session, sample.tick, sample.clock, ranking
                 if not candidates:
                     continue
                 # Only observations, never the executor or its request objects, cross the model boundary.
-                packet = {"candidates": dict(zip("ABC", candidates)), "plan": self.intentions(sample)}
-                with self.cv:
-                    self.serial += 1
-                    replaced = self.pending
-                    self.pending = Question(
-                        self.serial, sample.session, sample.tick, sample.at, sample.clock, packet
-                    )
-                    self.cv.notify()
-                if replaced:
-                    self.log(
-                        "local-advice", {"id": replaced.serial, "frame": replaced.frame, "status": "coalesced"}
-                    )
+                plan = self.intentions(sample)
+                if not hasattr(self.adapter, "brief"):
+                    self.offer(sample, {"candidates": dict(zip("ABC", candidates)), "plan": plan})
+                    continue
+                for item in candidates:
+                    if item["signal"] == "statistical-priority":
+                        continue
+                    brief = self.adapter.brief(sample, "A", item)
+                    if hasattr(self, "order") and (prior := self.order(sample, item)):
+                        brief["scene"]["近令回执_不代表达成"] = prior
+                        brief["because"]["order"] = "上次已提交 " + prior["action"] + " #" + prior["key"]
+                    packet = {"candidates": {"A": item}, "plan": plan, "brief": brief}
+                    self.offer(sample, packet, str(item["id"]), bool(item.get("urgent")))
             except Exception as exc:  # noqa: BLE001 - a failed optional worker cannot stop the game
                 self.log(
                     "local-advice",
@@ -203,12 +260,13 @@ class Advisory:
     def model(self):
         while True:
             with self.cv:
-                self.cv.wait_for(lambda: self.pending is not None or self.stop.is_set() or self.ended(), timeout=1)
+                self.cv.wait_for(lambda: self.pending or self.stop.is_set() or self.ended(), timeout=1)
                 if self.stop.is_set() or self.ended():
                     return
-                if self.pending is None:
+                if not self.pending:
                     continue
-                job, self.pending = self.pending, None
+                key = max(self.pending, key=lambda k: (self.pending[k].urgent, self.pending[k].serial))
+                self.considering = job = self.pending.pop(key)
             start = time.monotonic()
             row = {
                 "id": job.serial,
@@ -226,7 +284,7 @@ class Advisory:
                         row.update(selected=answer)
                         if hasattr(answer, "audit"):
                             row.update(ballot=answer.audit)
-                        if job.serial != self.serial or self.stop.is_set() or self.ended():
+                        if job.serial != self.versions.get(job.topic) or self.stop.is_set() or self.ended():
                             row.update(status="superseded")
                         elif time.monotonic() - job.clock > self.ttl:
                             row.update(status="expired")
@@ -234,38 +292,62 @@ class Advisory:
                             row.update(status="abstain")
                         else:
                             entry = job.packet["candidates"][answer[0]]
-                            self.answer = job, entry, OPTIONS[answer[1]]
-                            row.update(status="suggestion", subject=entry["id"], suggestion=OPTIONS[answer[1]])
+                            detail = getattr(answer, "audit", {}).get("proposal")
+                            if detail:
+                                suggestion = detail["suggest"]
+                                row["proposal"] = detail
+                            else:
+                                suggestion = OPTIONS[answer[1]]
+                            self.answers[job.topic] = job, entry, detail or suggestion
+                            row.update(status="suggestion", subject=entry["id"], suggestion=suggestion)
             except Exception as exc:  # noqa: BLE001 - a failed optional worker cannot stop the game
                 row.update(status="failed", error=type(exc).__name__)
+            finally:
+                with self.cv:
+                    self.considering = None
+                    if self.versions.get(job.topic) == job.serial:
+                        self.versions.pop(job.topic)
             self.log(
                 "local-advice", dict(row, at=time.time(), elapsedMs=round(1000 * (time.monotonic() - start), 2))
             )
 
     def current(self, sample):
         with self.cv:
-            ranking, reply, serial = self.ranked, self.answer, self.serial
+            ranking, replies = self.ranked, list(self.answers.values())
         result = {}
         if ranking:
             session, frame, clock, candidates = ranking
             if session == sample.session and frame <= sample.tick and 0 <= sample.clock - clock <= 1.5:
                 result["rankOnly"] = [c["id"] for c in candidates if self.adapter.valid(c, sample)]
-        if reply:
-            job, entry, suggestion = reply
+        live = []
+        for job, entry, suggestion in sorted(replies, key=lambda v:(v[0].urgent, v[0].serial), reverse=True):
             age = time.monotonic() - job.clock
             if (
                 job.session == sample.session
-                and serial == job.serial
                 and job.frame <= sample.tick
                 and job.clock <= sample.clock
                 and 0 <= age <= self.ttl
                 and self.adapter.valid(entry, sample)
+                and self._references_valid(job, sample)
             ):
-                result["opinionOnly"] = {
+                if isinstance(suggestion, dict) and hasattr(self, "order"):
+                    recorded = job.packet["brief"]["scene"].get("近令回执_不代表达成")
+                    if self.order(sample, entry) != recorded:
+                        continue
+                opinion = {
                     "id": job.serial,
                     "subject": entry["id"],
                     "sourceFrame": job.frame,
                     "ageMs": round(age * 1000),
                     "suggestion": suggestion,
                 }
+                if isinstance(suggestion, dict):
+                    if not self.adapter.proposal_valid(entry, sample, suggestion):
+                        continue
+                    opinion.update(suggestion, suggestion=suggestion["suggest"])
+                live.append(opinion)
+        if live:
+            result["opinionOnly"] = live[0]
+            if len(live) > 1:
+                result["otherOpinions"] = live[1:4]
         return {k: v for k, v in result.items() if v}

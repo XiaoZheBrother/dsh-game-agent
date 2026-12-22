@@ -580,6 +580,11 @@ class Ra2:
         return signals
 
     @staticmethod
+    def preflight_events(previous, current):
+        """Second read from the driver. No journal, history mutation or polling side effects."""
+        return changes(previous.world, current.world)
+
+    @staticmethod
     def facts(sample):
         """Expose the same columns as display(), indexed by public roster ID only."""
         view = sample.world
@@ -675,6 +680,10 @@ class Ra2:
                     "reason": "stale preflight observation",
                     "checkedFrame": v.get("frame"),
                 }
+            if request.get("delegated") and hasattr(remaining_ms, "check_sample"):
+                reason = remaining_ms.check_sample(Sample(origin.session, v["frame"], v))
+                if reason:
+                    return {"status": "not-sent", "reason": reason, "checkedFrame": v["frame"]}
             if request.get("when") and not self.ready(
                 request["when"], Sample(origin.session, v["frame"], v)
             ):

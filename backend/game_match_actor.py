@@ -173,7 +173,13 @@ class MatchActor(TerraTask):
                     {"kind": v["kind"], "index": v["index"]} for v in update.get("progressEvents", ())
                 ],
             }
-            payload = "同一步的现场补充，局势以新观察为准。仍只提交原步骤一次。\n" + compact(update)
+            detail = update.get("localAttention", {})
+            if detail.get("opinionOnly"):
+                self._steer_info["localOpinions"] = [x["id"] for x in
+                                                     (detail["opinionOnly"], *detail.get("otherOpinions", ()))]
+            label = ("同一步本地只读建议。沿用现场观察，自行判断。"
+                     if update.get("adviceOnly") else "同一步的现场补充，局势以新观察为准。")
+            payload = label + "仍只提交原步骤一次。\n" + compact(update)
             self.send(
                 {
                     "method": "turn/steer",

@@ -16,8 +16,9 @@ from time import time
 
 import game_conditions
 import game_dispatch
+import game_task_rules
 
-HELP = """本局多一种可选工具。你仍是操作负责人，本地 Qwen 默认只建议。你可以自主授予、收回有限操作权，或一直不授。仅你在答复顶层提交的 delegate 数组有效，可与 steps 一起提交。每项都写 id(自取短名)、when、durationMs(从登记起的有效毫秒)、uses(最多提交几次)、options(允许的动作列表)，可加 intent 表达判断意图。when 用 event 和可选 subject，或用 test(由不成立变为成立，登记时已成立也算)，也可同时指定事件与 test。每次匹配，本地可选其中一个提交、放弃或交回。与受托操作冲突的新直令优先，直令之间仍按原队列调度。localControl 显示仍有效的范围和近期结果。顶层 revoke:[授权名] 收回，["*"] 全收回；同名重授替代旧授权。撤回影响尚未提交的操作。仅限本局，恢复连接后不自动恢复授权。"""
+HELP = """本局多一种可选工具。你仍是操作负责人，本地 Qwen 默认只建议。你可以自主授予、收回有限操作权，或一直不授。只有你在答复顶层明确提交 delegate 或 tasks 才能登记。delegate 是数组，可与 steps 一起提交。每项都写 id(自取短名)、when、durationMs(从登记起的有效毫秒)、uses(最多提交几次)、options(允许的动作列表)，可加 intent 表达判断意图。when 用 event 和可选 subject，或用 test(由不成立变为成立，登记时已成立也算)，也可同时指定事件与 test。每次匹配，本地可选其中一个提交、放弃或交回。与受托操作冲突的新直令优先，直令之间仍按原队列调度。localControl 显示仍有效的范围和近期结果。顶层 revoke:[授权名] 收回，["*"] 全收回；同名重授替代旧授权。撤回影响尚未提交的操作。仅限本局，恢复连接后不自动恢复授权。"""
 HELP += (
     "\nwhen.subjects 可替代单个 subject，按指定 ID 中任一对象触发，仅传递命中的 ID。"
     "触发范围不改变 options 里的执行者。interruptRoute 默认 false；为 true 时，你允许本地应变"
@@ -54,6 +55,8 @@ class Permit:
     busy: bool = False
     key: str | None = None
     inquiry: Inquiry | None = None
+    via: str = "qwen"
+    lesson_source: str | None = None
 
     @property
     def name(self):
@@ -75,14 +78,17 @@ class Inquiry:
     deadline: float
     serial: int
     invalid: set = field(default_factory=set)
+    before: object = None
 
 
 class Delegation:
     """Adapter owns facts, scope validation and projection, never the choice."""
 
-    def __init__(self, choose, adapter, *, ttl=4.0):
+    def __init__(self, choose, adapter, *, ttl=4.0, book=None):
+        self.book = book
         self.choose, self.adapter, self.ttl = choose, adapter, ttl
-        self.instructions = HELP + "\n" + adapter.help
+        self.instructions = HELP + game_task_rules.MENU + game_task_rules.GUIDE + "\n" + adapter.help
+        self.checks = game_task_rules.Checks()
         # The same concise contract survives compaction and in-flight updates.
         # No suggested use, preferred action, expiry or scenario-specific cue.
         self.menu = (
@@ -90,6 +96,7 @@ class Delegation:
             "when 用 {event,subject?,test?} 或 {test}，单个 subject 可换 subjects 数组。"
             "interruptRoute:true 允许中断同成员未发的后续路点，默认不打断。revoke:[id] 撤回，[\"*\"] 全收回。"
             + getattr(adapter, "option_format", "")
+            + game_task_rules.MENU
         )
         self.active, self.changes, self.keys = {}, {}, {}
         self.history, self.pending = deque(maxlen=4), deque()
@@ -103,6 +110,7 @@ class Delegation:
             if rt.delegation or not callable(getattr(rt.driver, "execute_until", None)):
                 raise ValueError("one revocation-aware writer is required")
             self.board, self.rt = board, rt
+            self.previous = rt.latest
             rt.delegation = board.delegation = self
 
     def start(self):
@@ -112,6 +120,7 @@ class Delegation:
         with self.rt.cv:
             self.stopping = True
             self.revoke_all("match-end")
+            self.checks.observe(self, self.rt.latest, closing=True)
             self.rt.cv.notify_all()
         if self.worker.ident is not None:
             self.worker.join(5)
@@ -119,6 +128,7 @@ class Delegation:
     def _log(self, p, status, *, notice=False, **fields):
         row = dict(
             id=p.name,
+            via=p.via,
             grantStep=p.step,
             role=p.owner,
             status=status,
@@ -128,7 +138,7 @@ class Delegation:
         )
         self.board.log("local-control", row)
         self.history.append(
-            {k: row[k] for k in ("id", "grantStep", "status", "frame", "key", "choice", "reason") if k in row}
+            {k: row[k] for k in ("id", "grantStep", "via", "status", "frame", "key", "choice", "reason") if k in row}
         )
         if notice and not self.rt.end.is_set():
             self.rt.emit("local-return", to=p.owner, grant=p.name, tick=self.rt.latest.tick, status=status)
@@ -144,6 +154,7 @@ class Delegation:
             active = [
                 dict(
                     deepcopy(p.spec),
+                    via=p.via,
                     grantStep=p.step,
                     leftMs=int((p.deadline - now) * 1000),
                     leftUses=p.remaining,
@@ -152,7 +163,10 @@ class Delegation:
                 for p in self.active.values()
                 if p.deadline > now and p.remaining
             ]
-            return dict(active=active, recent=list(self.history))
+            view = dict(active=active, recent=list(self.history))
+            if self.checks.recent:
+                view["checks"] = list(self.checks.recent)
+            return view
 
     def _compile(self, role, spec, origin, step):
         fields = {"id", "when", "uses", "durationMs", "options", "intent", "interruptRoute"}
@@ -205,11 +219,26 @@ class Delegation:
             if not isinstance(grants, list):
                 raise ValueError("delegate must be an array")
             new = [self._compile(role, s, origin, step) for s in grants]
+            tasks = answer.get("tasks", [])
+            if not isinstance(tasks, list):
+                raise ValueError("tasks must be an array")
+            for raw in tasks:
+                compiled = game_task_rules.task(raw, self.rt.driver, self.adapter.events)
+                if "until" in raw and not callable(getattr(self.rt.driver, "preflight_events", None)):
+                    raise ValueError("adapter cannot recheck task completion before sending")
+                p = self._compile(role, compiled, origin, step)
+                if game_task_rules.ended(raw, self.rt.driver, self.rt.latest, self.rt.events[cursor:]):
+                    raise ValueError("task end already observed")
+                p.spec = deepcopy(raw)
+                p.lesson_source = game_task_rules.freeze(p.spec, self.book)
+                p.via = "direct-task" if "do" in raw else "qwen-task"
+                new.append(p)
             if len(set(p.name for p in new)) != len(new):
                 raise ValueError("ambiguous duplicate grant")
             self._withdraw([p.name for p in new], "replaced", byStep=step)
             for p in new:
-                self._log(p, "armed", scope=p.spec, session=origin.session, observed=origin.tick, after=p.cursor)
+                self._log(p, "armed", scope=p.spec, session=origin.session, observed=origin.tick,
+                          after=p.cursor, lessonSource=p.lesson_source)
                 self.active[p.name] = p
             self.rt.cv.notify_all()
 
@@ -245,12 +274,37 @@ class Delegation:
         rule = p.spec["when"]
         return "test" not in rule or game_conditions.matches(rule["test"], self.rt.driver.facts(sample))
 
+    def recheck_end(self, job, previous, current):
+        """Use public observations only. Called under the writer lock, including before journal I/O."""
+        source = self.keys.get(job.key)
+        if not source:
+            return "unknown capability"
+        p = self.active.get(source["id"])
+        if not p or p.key != job.key:
+            return "no-longer-authorized"
+        if "until" not in p.spec:
+            return None
+        try:
+            events = self.rt.driver.preflight_events(previous, current) if "event" in p.spec["until"] else ()
+            if not game_task_rules.ended(p.spec, self.rt.driver, current, events):
+                return None
+            reason = "until"
+        except (ValueError, KeyError, AttributeError, IndexError, TypeError, OverflowError):
+            reason = "unverified-task-end"
+        self._drop(p, reason, checkedFrame=current.tick)
+        return reason
+
     def observe(self, sample, events):
         """Called only on a new sample. No network, observation or game call here."""
+        self.checks.observe(self, sample)
+        before, self.previous = self.previous, sample
         for p in list(self.active.values()):
             try:
                 if self.rt.clock() >= p.deadline:
                     self._drop(p, "expired")
+                    continue
+                if game_task_rules.ended(p.spec, self.rt.driver, sample, events):
+                    self._drop(p, "until")
                     continue
                 for n, b in enumerate(p.bindings):
                     if n not in p.dropped and not self.adapter.owned(b, sample):
@@ -279,11 +333,11 @@ class Delegation:
                     matches = [{"kind": "test", "tick": sample.tick}] if rising else []
                 if not matches or not level or p.busy or not p.remaining or self.active.get(p.name) is not p:
                     continue
-                self._offer(p, sample, matches[0])
+                self._offer(p, sample, matches[0], before)
             except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError) as exc:
                 self._drop(p, "scope-error", detail=str(exc)[:140], notice=True)
 
-    def _offer(self, p, sample, event):
+    def _offer(self, p, sample, event, before=None):
         if "subject" in p.spec["when"]:
             event = dict(event, ids=[str(p.spec["when"]["subject"])])
         candidates = {}
@@ -316,10 +370,23 @@ class Delegation:
             changes,
             min(p.deadline, sample.clock + self.ttl),
             self.serial,
+            before=before,
         )
         p.inquiry = q
-        self.pending.append(q)
         self._log(p, "offered", question=q.serial, event=event)
+        if p.via == "direct-task":
+            try:
+                if len(candidates) != 1:
+                    self._log(p, "ambiguous", notice=True, reason="no unique target", question=q.serial)
+                    return
+                # Queue under the same lock. Only the native writer can send.
+                self._settle(q, "A", None, 0)
+            finally:
+                if not p.key and p.inquiry is q:
+                    p.busy = False
+                    p.inquiry = None
+            return
+        self.pending.append(q)
         self.rt.cv.notify_all()
 
     def _stale(self, q):
@@ -400,7 +467,10 @@ class Delegation:
             self._log(p, "ignored", reason=reason, notice=True, **extra)
             return
         n, request, _ = entry
-        source = dict(id=p.name, grantStep=p.step, question=q.serial, option=n + 1, trigger=q.event.get("index"))
+        source = dict(id=p.name, via=p.via, grantStep=p.step, question=q.serial, option=n + 1, trigger=q.event.get("index"))
+        if p.lesson_source:
+            source.update(lessonSource=p.lesson_source, trialOf=p.spec["trialOf"], role=p.owner,
+                          probe={k:deepcopy(p.spec[k]) for k in ("expect","checkMs")})
         if yielding:
             source["yielding"] = yielding
         if extra.get("ballot", {}).get("recalls"):
@@ -441,6 +511,7 @@ class Delegation:
                     prior.withdrawn = "route superseded by " + job.key
         p = self.active.get(source["id"])
         if p and p.key == job.key:
+            self.checks.arm(self, p, job, source)
             p.key = None
             p.busy = False
             p.inquiry = None
@@ -483,6 +554,12 @@ class Delegation:
                 options={k: deepcopy(cmd["params"]) for k, (_, cmd, _) in q.commands.items()},
             )
             packet["observation"] = self.adapter.project(q.sample, packet)
+            if q.before and hasattr(self.adapter, "change"):
+                delta = self.adapter.change(q.before, q.sample, packet)
+                if delta:
+                    packet["change"] = delta
+            if p.spec.get("expect"):
+                packet["expect"] = deepcopy(p.spec["expect"])
             if "test" in p.spec["when"]:
                 packet["event"]["test"] = deepcopy(p.spec["when"]["test"])
             selected = self.choose(deepcopy(packet))

@@ -55,7 +55,7 @@ class Roles:
 
     def check(self, role, answer, assigned):
         """Reject mixed requests atomically, before cancelling or moving a camera."""
-        if answer.keys() & {"delegate", "revoke"} and role.name != self.primary:
+        if answer.keys() & {"delegate", "revoke", "tasks"} and role.name != self.primary:
             raise ValueError("Only the designated controller may delegate")
         if "follow" in answer and not role.camera:
             raise ValueError("Camera owned by a different role")
@@ -292,6 +292,7 @@ class MemberLoop(Loop):
         self.admission = self.slot = None
         self.watch = None
         self.withdrawal_step = None
+        self.shown_advice = set()
 
     def validate_binding(self, item):
         self.board.roles.check(self.role, {"steps": [item]}, self.mine)
@@ -314,8 +315,8 @@ class MemberLoop(Loop):
 
     def queue_steps(self, answer, steps, sample, viewer):
         # Single entry point shared by early commit and the ordinary single record.
-        if "delegate" in answer:
-            self.board.delegation.update(self.role, {"delegate": answer["delegate"]},
+        if answer.keys() & {"delegate", "tasks"}:
+            self.board.delegation.update(self.role, {k:answer[k] for k in ("delegate","tasks") if k in answer},
                                          sample, self.step, self.observed_cursor)
         return super().queue_steps(answer, steps, sample, viewer)
 
@@ -339,6 +340,7 @@ class MemberLoop(Loop):
 
     def begin_cycle(self, sample):
         self.step = self.board.allocate(self.role.name, sample)
+        self.shown_advice.clear()
         if self.slot:
             self.log("admission", dict(self.slot, step=self.step, frame=sample.tick))
             self.slot = None
@@ -368,6 +370,9 @@ class MemberLoop(Loop):
                 detail = self.board.sidecar.current(sample)
                 if detail:
                     packet["localAttention"] = detail
+                    self.shown_advice.update(
+                        x["id"] for x in (detail.get("opinionOnly"), *detail.get("otherOpinions", ())) if x
+                    )
             if self.role.controls and hasattr(self.tools, "continuations"):
                 self.tools.continuations(self, sample, packet)
         if not self.voice or not hasattr(self.voice, "context"):
@@ -403,6 +408,25 @@ class MemberLoop(Loop):
         packet.update(progress=progress, outcomes=outcomes, outstanding=outstanding, waitingForObservation=waiting)
         return self.prepare_packet(packet, sample)
 
+    def new_advice(self, origin):
+        """Supplement a busy owner without scheduling a new turn or granting write authority."""
+        if not self.board.sidecar or self.role.name != self.board.roles.primary:
+            return None
+        sample, _ = self.rt.snapshot()
+        if (not sample or self.rt.end.is_set() or sample.session != origin.session
+                or sample.world.get("terminal")):
+            return None
+        detail = self.board.sidecar.current(sample)
+        fresh = [x for x in (detail.get("opinionOnly"), *detail.get("otherOpinions", ()))
+                 if x and (x.get("urgent") or x.get("signal") in getattr(self.tools, "fast_signals", ()))
+                 and x["id"] not in self.shown_advice]
+        if not fresh:
+            return None
+        self.shown_advice.update(x["id"] for x in fresh)
+        return {"step": self.step, "now": {"frame": sample.tick}, "transitions": {},
+                "updatedAt": sample.at, "adviceOnly": True,
+                "localAttention": {"opinionOnly": fresh[0], "otherOpinions": fresh[1:]}}
+
     def interrupts(self, wait):
         if wait.get("stopOn"):
             return getattr(self.tools, "live_signals", ())
@@ -432,6 +456,10 @@ class MemberLoop(Loop):
             sample, cursor, kinds=live, owns_progress=self.mine, fast=fast
         ) if self.role.controls else None
         if poll is not None:
+            if self.board.sidecar and self.role.name == self.board.roles.primary:
+                signals = poll
+                def poll():
+                    return signals() or self.new_advice(sample)
             poll.discrete = True
         if not self.role.controls:
             answer = self.read_choice(self._ask(message, images, updates=poll))
@@ -642,6 +670,16 @@ def assemble(
                     if roles.members[n].controls and row.get("plan")}
 
         sidecar.connect(read, intentions, rt.end.is_set)
+        if hasattr(getattr(sidecar, "adapter", None), "claim"):
+            def order(sample, item):
+                with rt.cv:
+                    job = rt.last_change.get(sidecar.adapter.claim(item))
+                    if (not job or job.completed_tick > sample.tick or job.origin.session != sample.session
+                            or job.receipt.get("status") not in ("submitted", "confirmed")):
+                        return None
+                    return sidecar.adapter.describe_order(job.request, job.completed_tick, job.key,
+                                                         job.receipt["status"])
+            sidecar.order = order
     threads = {a.thread for a in actors.values()}
     if not all(threads) or len(threads) != len(roles.members) or set(actors) != set(roles.members):
         raise ValueError("Each role needs its own thread")

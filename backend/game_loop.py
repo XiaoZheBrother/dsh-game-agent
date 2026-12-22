@@ -674,7 +674,7 @@ class Loop:
         return result
 
     def issue(self, answer, sample):
-        if answer.keys() & {"delegate", "revoke"} and not getattr(getattr(self, "board", None), "delegation", None):
+        if answer.keys() & {"delegate", "revoke", "tasks"} and not getattr(getattr(self, "board", None), "delegation", None):
             raise ValueError("Local delegation is unavailable")
         steps = self.executable_steps(answer.get("steps") or [])
         with self.rt.cv:

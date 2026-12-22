@@ -33,6 +33,10 @@ def present(packet):
     if not targets.issubset(view["visible"]):
         raise ValueError("missing target")
     facts = dict(触发=event["kind"], 我方=mine, 周围=visible)
+    if packet.get("change"):
+        facts["变化"] = packet["change"]
+    if packet.get("expect"):
+        facts["事后核对目标"] = packet["expect"]
     if "test" in event:
         facts["已满足条件"] = event["test"]
     if set(event.get("ids", ())) != set(mine):
@@ -188,6 +192,18 @@ class Field:
         except (TypeError, KeyError, ValueError):
             pass
         return False
+
+    @staticmethod
+    def change(previous, sample, packet):
+        prior = entities(previous.world, "owned")
+        result = {}
+        for k, v in packet["observation"]["mine"].items():
+            if k in prior and prior[k].get("type") == v.get("type"):
+                diff = {name: [prior[k][name], v[name]] for name in ("health", "mission", "cell")
+                        if name in prior[k] and name in v and prior[k][name] != v[name]}
+                if diff:
+                    result[k] = diff
+        return result
 
     @staticmethod
     def project(sample, packet):

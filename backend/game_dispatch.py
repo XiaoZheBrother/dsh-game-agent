@@ -32,7 +32,7 @@ def describe(driver, request, origin):
 
 
 def priority(job):
-    return not bool(job.viewer), not job.request.get("react", False)
+    return not bool(job.viewer), not (job.request.get("react", False) or getattr(job, "clearance", None))
 
 
 def ordered(queue, served):

@@ -16,6 +16,7 @@ COMMAND_FIELDS = frozenset(
         "follow",
         "cancel",
         "delegate",
+        "tasks",
         "revoke",
         "wait",
         "after",
@@ -55,7 +56,7 @@ class Turn:
         if type(tag) is not int or tag != self.step:
             raise ValueError("Mismatched game step")
         if key == "commit":
-            if packet.keys() - COMMAND_FIELDS or not (packet.get("steps") or packet.get("delegate") or packet.get("revoke")):
+            if packet.keys() - COMMAND_FIELDS or not any(packet.get(k) for k in ("steps", "delegate", "tasks", "revoke")):
                 raise InvalidEnvelope("首行 commit 只放动作 steps，note 另起一行")
         elif packet.keys() - VOICE_FIELDS or not (packet.get("say") or "").strip():
             raise ValueError("Expected a voice-only reaction")

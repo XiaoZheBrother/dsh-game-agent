@@ -11,6 +11,8 @@ ENGINE = "realtime-v2"
 CORE = (
     "game_conditions",
     "game_contingency",
+    "game_task_rules",
+    "game_response_review",
     "game_control",
     "ra2_selection",
     "game_dispatch",
@@ -22,6 +24,7 @@ CORE = (
     "game_attention",
     "game_local_advice",
     "game_local_ballot",
+    "game_proposal",
     "game_local_memory",
     "game_experience",
     "viewer_learning",

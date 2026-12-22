@@ -291,6 +291,9 @@ class Priorities:
         ):
             raise ValueError("invalid attention model")
         self.peak, self.hp, self.hit, self.prior = {}, {}, {}, {}
+        self.preceding = {}
+        self.positions, self.last_position = {}, {}
+        self.actions = set()
         self.recent, self.ranking, self.seen = [], [], set()
         self.next = 0
 
@@ -371,12 +374,22 @@ class Priorities:
     def observe(self, sample, events):
         now = sample.at
         own, seen = (entities(sample.world, k) for k in ("owned", "entities"))
+        self.preceding.clear()
+        for uid in self.positions.keys() - own.keys():
+            self.positions.pop(uid)
+            self.last_position.pop(uid, None)
         for uid, u in own.items():
             hp = u.get("health")
             if hp is None or not u.get("cell"):
                 continue
             self.peak[uid] = max(self.peak.get(uid, 0), hp)
             old, at = self.hp.get(uid, (hp, now))
+            last = self.positions.get(uid)
+            if last and last[0] != u["cell"] and 0 <= now - last[1] <= 1.5:
+                self.last_position[uid] = last
+            self.positions[uid] = dict(u["cell"]), now
+            if hp < old and 0 <= now - at < 0.75:
+                self.preceding[uid] = old
             if hp < old and now - at < 0.75:
                 self.hit[uid] = now
                 self.recent.append((now, uid, u["cell"]))
@@ -396,6 +409,7 @@ class Priorities:
                 "onScreen": i in seen,
                 "mission": u.get("mission"),
                 "signal": reason,
+                "urgent": reason in ("damage", "effect-check"),
             }
 
         ranking = None
@@ -403,15 +417,113 @@ class Priorities:
             self.next = now + 0.5
             self.ranking = self.rank(sample, own, seen)
             ranking = [entry(i, "statistical-priority") for i in self.ranking]
-        actual = {
-            str(i): e["kind"]
-            for e in events
-            if e["kind"] in ("damage", "contact")
-            for i in e["ids"]
-            if (str(i) in own if e["kind"] == "damage" else str(i) in seen)
-        }
+        actual, feedback = {}, {}
+        for e in events:
+            if e["kind"] == "local-return" and e.get("check"):
+                for member in e["check"]["members"]:
+                    uid = member.removeprefix("entity:")
+                    if uid in own and member == "entity:" + uid:
+                        actual.setdefault(uid, "effect-check")
+                        feedback[uid] = {"key": e["key"], "status": e["status"],
+                                         "expect": e["check"].get("expect")}
+            if e["kind"] in ("damage", "contact"):
+                for i in map(str, e["ids"]):
+                    if i in (own if e["kind"] == "damage" else seen):
+                        actual[i] = e["kind"]
         if not actual:
             return ranking, []
-        candidates = sorted(actual, key=lambda i: actual[i] != "damage")
+        candidates = sorted(actual, key=lambda i: actual[i] == "contact")
         candidates.extend(i for i in self.ranking if i in own and i not in actual)
-        return ranking, [entry(i, actual.get(i, "statistical-priority")) for i in candidates[:3]]
+        result = [entry(i, actual.get(i, "statistical-priority")) for i in candidates[:max(3,len(actual))]]
+        for item in result:
+            if item["id"] in feedback:
+                item["feedback"] = feedback[item["id"]]
+        return ranking, result
+
+    def brief(self, sample, key, item):
+        """Only currently visible objects. Descriptions are never parsed as executable orders."""
+        uid, here = item["id"], item["cell"]
+        seen = entities(sample.world, "entities")
+        nearby = []
+        if here:
+            for i, u in seen.items():
+                if i == uid or not u.get("cell"):
+                    continue
+                nearby.append((distance(here, u["cell"]), i, u["type"], u.get("relation") or "unknown"))
+        nearby.sort()
+        summary = {k: v for k, v in item.items() if v is not None}
+        summary["画面内最近对象_格距编号类型关系"] = nearby[:5]
+        facts = {"signal": item["signal"] + " " + item["type"] + " #" + uid,
+                 "visibility": "对象当前在画面内" if item["onScreen"] else "对象不在画面内"}
+        if item["mission"] is not None:
+            facts["mission"] = "当前任务码 " + str(item["mission"])
+        if item.get("feedback"):
+            facts["feedback"] = "操作核对 " + item["feedback"]["key"] + " " + item["feedback"]["status"]
+        if uid in self.preceding:
+            facts["hp"] = f"生命 {self.preceding[uid]}→{item['hp']}"
+        if nearby:
+            d, i, kind, relation = nearby[0]
+            facts["near"] = f"相距 {d} 格见 {kind} #{i}，关系 {relation}"
+        verbs = {"continue": "保持原令"}
+        expect = {"progress": "原任务继续推进", "unknown": "效果待核实"}
+        if not item["mine"] or not item["onScreen"]:
+            verbs["inspect"] = "查看该位置，核实对象状况"
+            expect["observe"] = "看清对象状况"
+        if item["mine"]:
+            expect["stable"] = "生命不再下降"
+            if item["kind"] != "building" and item["onScreen"]:
+                for name, label in [("scatter", "散开"), ("guard", "警戒"), ("stop", "停止当前操作")]:
+                    if name in self.actions:
+                        verbs[name] = label
+                expect["change"] = "对象任务状态变化"
+                previous = self.last_position.get(uid)
+                if previous and 0 <= sample.at - previous[1] < 5 and "move" in self.actions:
+                    cell = previous[0]
+                    pos = f"({cell['x']},{cell['y']})"
+                    facts["path"] = "刚经过 " + pos + "，当前通行未核实"
+                    verbs["move"] = "向上一位置 " + pos + " 移动"
+                    expect["position"] = "移近该位置"
+                if "attack" in self.actions:
+                    for _, i, kind, relation in nearby[:5]:
+                        if relation == "enemy" and i.isdecimal() and len(i) < 24:
+                            verbs["attack_" + i] = "攻击 " + kind + " #" + i
+        targets = {k[7:]: {field: seen[k[7:]].get(field) for field in ("owner", "kind", "type", "relation")}
+                   for k in verbs if k.startswith("attack_")}
+        return {"for": key, "scene": summary, "suggest": verbs, "because": facts, "expect": expect,
+                "targetIdentity": targets}
+
+    @staticmethod
+    def references_valid(brief, sample):
+        if not brief.get("targetIdentity"):
+            return True
+        seen = entities(sample.world, "entities")
+        return all(uid in seen and all(seen[uid].get(k)==v for k,v in expected.items())
+                   for uid, expected in brief["targetIdentity"].items())
+
+    @staticmethod
+    def claim(item):
+        return "entity:" + item["id"]
+
+    @staticmethod
+    def describe_order(request, tick, key, status):
+        params = request.get("params", {})
+        if request.get("method") == "batch":
+            return None
+        return {"key": key, "frame": tick, "status": status,
+                "action": params.get("action", request["method"]),
+                **{p: params[p] for p in ("target", "cell") if p in params}}
+
+    @staticmethod
+    def proposal_valid(entry, sample, proposal):
+        action = proposal["action"]
+        if action in ("continue", "inspect"):
+            return True
+        visible = entities(sample.world, "entities")
+        u = visible.get(entry["id"])
+        if not u or u.get("owner") != entry["owner"] or u.get("type") != entry["type"]:
+            return False
+        if action.startswith("attack_"):
+            return visible.get(action[7:], {}).get("relation") == "enemy"
+        if action == "move":
+            return u.get("cell") == entry["cell"]
+        return True

@@ -97,13 +97,21 @@ class GameExperience:
             # Only the reviewed revision and its own confirmed steps count.
             card.pop("tested", None)
             verified = {t["step"] for t in relevant if t.get("confirmed") is True
-                        and type(t.get("step")) is int and t.get("expect") == card.get("expect")}
+                        and type(t.get("step")) is int and (
+                            bool(card.get("probe")) and t.get("probe") == card["probe"]
+                            if (isinstance(card.get("origin"),dict) and card["origin"].get("type")=="response-review")
+                            else t.get("expect") == card.get("expect")
+                        )}
             if verdict == "keep" and set(refs) <= verified:
                 card["tested"] = {"previous": item["source"], "steps": list(dict.fromkeys(refs))}
         if verdict=='revise':
             fields=('claim','when','expect','tags')
             if all(isinstance(proposal.get(k),str) and proposal[k].strip() for k in fields[:3]) and isinstance(proposal.get('tags'),list) and all(isinstance(t,str) and t for t in proposal['tags']) and proposal['tags']:
                 card.update({k:proposal[k] for k in fields})
+                if isinstance(card.get("origin"),dict) and card["origin"].get("type") == "response-review":
+                    card.pop("probe", None)
+                    if proposal.get("probe"):
+                        card["probe"] = proposal["probe"]
             else:
                 verdict='inconclusive'
         card['lastReview']=proposal.get('reason','')

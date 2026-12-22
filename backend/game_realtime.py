@@ -198,6 +198,8 @@ class Runtime:
             if self.active and self.active.clearance and not self.active.withdrawn:
                 try:
                     invalid = "match-end" if sample.world.get("terminal") else self.active.clearance()
+                    if self.delegation and not sample.world.get("terminal"):
+                        invalid = self.delegation.recheck_end(self.active, old, sample) or invalid
                 except Exception:
                     invalid = "eligibility unavailable"
                 if invalid:
@@ -570,6 +572,20 @@ class Runtime:
                     if self.end.is_set() or self.interruption(job):
                         return 0
                 return None if ttl is None else ttl - (self.clock() - job.queued) * 1000
+
+            if job.clearance and self.delegation:
+                def check_sample(current):
+                    with self.cv:
+                        if self.end.is_set() or self.active is not job or current.session != job.origin.session:
+                            return "inactive operation"
+                        # A read can contain a real termination edge even
+                        # after the sampler advanced or a direct order won.
+                        superseded = current.tick < self.latest.tick
+                        end = self.delegation.recheck_end(job, latest if superseded else self.latest, current)
+                        return job.withdrawn or end or (
+                            "preflight observation superseded" if superseded else self.interruption(job)
+                        )
+                remaining.check_sample = check_sample
 
             if self.end.is_set():
                 result = {"status": "not-sent", "reason": "session finished"}
