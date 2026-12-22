@@ -448,6 +448,77 @@ def test_dormant_actor_plan_has_priority(lab):
     assert t.writes == [("match", "order-group", dict(action="stop", units=["u"]))]
 
 
+@pytest.mark.parametrize("after", [.2, 9.9, 10.1, 30.0])
+def test_fixed_response_does_not_consult_the_model_or_wait_for_a_period(lab, after):
+    t = lab
+    t.local.choose = lambda *_: pytest.fail("the whole menu belongs to the controller's explicit plan")
+    action = dict(method="order-group", params=dict(action="stop", units=["u"]),
+                  when=dict(event="damage", subject="u"), react=True)
+    job = t.submit(steps=[action], delegate=[permit(durationMs=40000)])[0][0]
+    t.clock[0] += after
+    t.rt.publish(news(2, hp=83, clock=t.clock[0]))
+    t.local.resolve(t.local.pending.popleft())
+    assert t.rt.execute_one()
+    assert job.receipt["status"] == "submitted" and len(t.writes) == 1
+    assert any(n == "local-control" and r["status"] == "covered" for n, r in t.messages)
+    assert t.local.view()["active"][0]["leftUses"] == 1
+
+
+def test_a_confirmed_local_intervention_blocks_only_pre_receipt_replies(lab):
+    t = lab
+    q = t.ask()
+    old, cursor = t.rt.snapshot()
+    t.local.resolve(q)
+    assert t.rt.execute_one()
+    order = dict(method="order-group", params=dict(action="stop", units=["u"]))
+    late = t.rt.enqueue("91.1", order, old, observed_cursor=cursor)
+    t.rt.execute_one()
+    assert late.receipt["status"] == "not-sent"
+    assert len(t.writes) == 1
+    fresh, seen = t.rt.snapshot()
+    updated = t.rt.enqueue("92.1", order, fresh, observed_cursor=seen)
+    assert t.rt.execute_one() and updated.receipt["status"] == "submitted"
+    assert len(t.writes) == 2
+
+
+def test_stale_duplicate_cannot_spend_the_next_use_by_cancellation(lab):
+    t = lab
+    q = t.ask(uses=2)
+    old, cursor = t.rt.snapshot()
+    t.local.resolve(q)
+    assert t.rt.execute_one()
+    t.rt.publish(news(3, hp=86))
+    t.local.resolve(t.local.pending.popleft())
+    second = t.rt.pending[0]
+    late = t.rt.enqueue("91.1", dict(method="order-group", params=dict(action="stop", units=["u"])),
+                        old, observed_cursor=cursor)
+    assert t.rt.execute_one()
+    t.rt.execute_one()
+    assert second.receipt["status"] == "submitted" and len(t.writes) == 2
+    assert late.receipt["status"] == "not-sent"
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_model_preflight_distinguishes_accepted_and_expired_responses(lab, expired):
+    t = lab
+    called = []
+    t.local.choose = lambda packet: called.append(packet) or "A"
+    action = dict(method="order-group", params=dict(action="stop", units=["u"]), expiresMs=1000,
+                  when=dict(event="damage", subject="u"), react=True)
+    job = t.submit(steps=[action], delegate=[permit()])[0][0]
+    t.clock[0] += 2.0 if expired else .2
+    t.rt.publish(news(2, hp=75, clock=t.clock[0]))
+    if not expired:
+        assert t.rt.execute_one()
+    t.local.resolve(t.local.pending.popleft())
+    if expired:
+        assert t.rt.execute_one()
+    assert job.receipt["status"] == ("not-sent" if expired else "submitted")
+    assert bool(called) is expired
+    assert len(t.writes) == 1
+    assert t.writes[0][2]["action"] == ("guard" if expired else "stop")
+
+
 def moving(lab, **grant):
     lab.submit(delegate=[permit(**grant)])
     jobs = lab.submit(steps=[dict(

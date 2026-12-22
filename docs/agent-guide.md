@@ -101,7 +101,9 @@ python backend/ra2_campaign.py --skill "D:/my-ra2/.agents/skills/ra2-battle-cont
 - 基地、情报和解说默认沿用本局快速模型。如多路请求经常同时等待，开新局时可分别指定 `--base-model`、`--intel-model`、`--commentary-model` 对照测试。续局时保留原有分工与会话，运行中不会自行更换模型。
 - 多人协作时每轮交一个完整 JSON。各角色的观察有帧号和时效，发给队友的计划与操作回执分开记录。跨职责的混合指令会整组退回，只有一个执行器串行提交。恢复时校验 `crew-threads.json`、`crew-cycles.jsonl` 和操作日志，保留各自尚未读到的回执。遇到缺失的归属记录或未知回执，先查原局，不能重发试错。
 - 其他游戏可用 `game_crew.Roles` 声明分工，提供 `owner(request)` 验证完整指令及嵌套操作，用可选的 `project(role, packet, sample)` 筛选各自需要的观察，再用 `assemble` 接到同一个 `Runtime`。示例在 `backend/ra2_crew.py`。选择何时做什么留给角色，适配器负责权限和数据。
-- `--strategy-interval` 控制两次自动分析的最小间隔，默认 30 秒。`--strategy-ttl` 默认 90 秒，从观察时刻起算，必须大于前者。过期和跨局建议不再注入。续接要沿用本局的模型分工和搜索权限。可从 `strategy.jsonl` 核对分析返回时间，从 `inputs.jsonl` 核对建议有无进入操作方的输入。收到建议不代表采纳。
+- `--strategy-interval` 控制例行分析的最小间隔，默认 30 秒。`--strategy-ttl` 默认 90 秒，从观察时刻起算，必须大于前者。过期和跨局建议不再注入。续接要沿用本局的模型分工和搜索权限。
+- 多角色事件模式下，参谋可用 `contingencies` 列出可能变化和建议，由对应操作者决定是否预先提交条件动作、提供本地选择权或继续观察。只有操作者提交的 `steps[].react` 和 `delegate` 才能安排即时应对。条件动作命中后走原有核验队列，本地选择不再重复判断已由有效预案完全覆盖的选项。
+- 参谋可选 `reviewOn` 数组。在建议有效期内，任一指定的新事件或公开事实由假变真，就用最新观察复查一次，无需等到例行间隔。显式咨询仍可优先发起。参谋的文字、复查和咨询均无操作权限。用 `strategy.jsonl` 的 `reviewFor` 对照触发来源，用 `inputs.jsonl`、`triggers.jsonl`、`local-control.jsonl` 和 `dispatch.jsonl` 区分收到建议、选择、触发及实际回执。
 - 参谋在两次分析之间最多暂存 64 个对象最后一次可见的记录。已离开视野的对象标为 `recentlySeen`，带来源步骤和游戏时钟，沿用上述有效期。新游戏适配器可给 `Advisor` 传入 `evidence(state)`，返回以稳定对象 ID 为键的精简记录，值为 `None` 时撤回旧观察。
 - 接其他游戏时，复用 `backend/game_advisor.py` 的 `Advisor`，传给 `game_loop.Loop`。适配器提供玩家可见的状态，将需要及时补充的事件类型放入 `interrupts`。模型支持时会在同一轮判断中补充现场变化，命令仍通过原有的单个执行器预检并等待回执。游戏速度由各自的游戏设置管理。
 - 对连续上报相同对象 ID 的事件，可将类型放入 `continuous_signals`。本轮已经报告过的同一组对象继续变化时会合并记录，出现新对象或新细节时再补充。常规观察和原始事件仍完整保留。

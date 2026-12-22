@@ -65,6 +65,11 @@ def matches(expr, facts):
     return _evaluate(expr, facts) is True
 
 
+def level(expr, facts):
+    """Expose unknown as distinct from false for edge-triggered observers."""
+    return _evaluate(expr, facts)
+
+
 def _evaluate(expr, facts):
     """None means missing information. Never treat it as proof of absence."""
     for group, decisive in (("any", True), ("all", False)):

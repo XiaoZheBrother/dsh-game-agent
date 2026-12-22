@@ -494,6 +494,10 @@ class Loop:
             if progress:
                 packet["progressEvents"] = progress
             packet = self.prepare_supplement(packet, latest)
+            if "observedThrough" in packet:
+                # A supplemental report supersedes the advisor's snapshot.
+                # It cannot advance the controller's own write authority.
+                packet["observedThrough"] = stop
             if getattr(self.advisor, "evidence", None):
                 # Same step, newer facts. Use a complete snapshot and never
                 # attach the previous camera's screenshot or start a new turn.

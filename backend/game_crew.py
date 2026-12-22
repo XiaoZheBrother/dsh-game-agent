@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from game_admission import Admission, parse_pacing
 import game_attention
+from game_contingency import StrategyWatch
 from game_loop import CONTINUATION_TOOLS, Loop, SceneSignals, fatal_turn
 from game_turn import Turn
 from game_realtime import atomic
@@ -349,6 +350,9 @@ class MemberLoop(Loop):
         hint = super().reply_format() + self.role.scope
         if self.board.delegation and self.role.name == self.board.roles.primary:
             hint += "\n" + self.board.delegation.menu
+        if self.watch:
+            hint += "\n已想好条件和动作可在 steps 中加 react:true 和 when，命中即执行一次，不用等模型。" \
+                    "有待再判断的变化可用 wait.stopOn 或 wait.until。已有动作仍有效时无需重发。"
         return hint
 
     def prepare_packet(self, packet, sample):
@@ -358,6 +362,8 @@ class MemberLoop(Loop):
             packet["localControl"] = self.board.delegation.view()
         if self.watch:
             packet["wokeFor"] = self.watch.wake
+            if self.role.name == self.board.roles.primary and self.rt.strategy_watch:
+                packet["observedThrough"] = self.observed_cursor
             if self.role.controls and self.board.sidecar:
                 detail = self.board.sidecar.current(sample)
                 if detail:
@@ -665,6 +671,9 @@ def assemble(
 
     if advisor is not None and hasattr(advisor, "admission"):
         advisor.admission = bind(advisor.actor, "strategy")
+    if event_driven and advisor is not None and hasattr(advisor, "watch"):
+        advisor.watch = rt.strategy_watch = StrategyWatch(rt, roles, tools, advisor.lifetime, local_control)
+        advisor.context += advisor.watch.brief
     for name, role in roles.members.items():
         loop = MemberLoop(
             board,

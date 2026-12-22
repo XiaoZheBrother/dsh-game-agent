@@ -10,6 +10,7 @@ BACKEND = Path(__file__).resolve().parent
 ENGINE = "realtime-v2"
 CORE = (
     "game_conditions",
+    "game_contingency",
     "game_control",
     "ra2_selection",
     "game_dispatch",

@@ -157,6 +157,7 @@ class Runtime:
         self.branch_winners = {}
         self.last_change = {}
         self.delegation = None
+        self.strategy_watch = None
 
     def priority_input(self, data):
         with self.cv:
@@ -208,6 +209,8 @@ class Runtime:
             if self.delegation and not sample.world.get("terminal"):
                 self.delegation.observe(sample, self.events[start:])
             self.progress.observe(sample, self.emit)
+            if self.strategy_watch:
+                self.strategy_watch.observe(sample)
             if sample.world.get("terminal"):
                 self.finish(result=sample.world["terminal"])
             elif self.awaiting_observation:
@@ -300,7 +303,11 @@ class Runtime:
             parent = request.get("after")
             job.missing_parent = bool(parent and parent not in self.by_id)
             if self.delegation and not clearance:
-                self.delegation.direct(job)
+                # A known stale answer cannot invalidate the next authorized
+                # intervention while awaiting its own not-sent receipt.
+                job.withdrawn = self._stale_after_reaction(job)
+                if not job.withdrawn:
+                    self.delegation.direct(job)
             # If a durable intent cannot be recorded, no writer can see this job.
             self.log(
                 "dispatch",
@@ -343,7 +350,7 @@ class Runtime:
         if result.get("status") in {"confirmed", "submitted"} or partial_write:
             for target in job.plan.replaces:
                 self.last_change[target] = job
-                if job.request.get("react"):
+                if job.request.get("react") or job.clearance:
                     self.last_reaction[target] = job
         job.finished.set()
         self.cv.notify_all()
@@ -424,7 +431,7 @@ class Runtime:
             except (TypeError, ValueError, KeyError, AttributeError):
                 pass  # The adapter checks the request at preflight.
         for earlier in prior:
-            if (earlier and earlier.request.get("react") and earlier.completed_cursor is not None
+            if (earlier and (earlier.request.get("react") or earlier.clearance) and earlier.completed_cursor is not None
                     and earlier.completed_cursor > job.observed_cursor
                     and (not job.request.get("react") or job.registered > earlier.selected)
                     and not self._follows(job, earlier)):
@@ -464,6 +471,11 @@ class Runtime:
                 return "arrival no longer current"
         return None
 
+    @staticmethod
+    def expired(job, now):
+        limit = job.request.get("expiresMs")
+        return limit is not None and 1000 * (now - job.queued) >= limit
+
     def select(self):
         """Resolve the actor's own dependencies; independent work need not wait."""
         with self.cv:
@@ -474,11 +486,10 @@ class Runtime:
                 if job.yield_to is not None:
                     continue
                 req = job.request
-                limit = req.get("expiresMs")
                 dep = req.get("after")
                 parent = self.by_id.get(dep) if dep else None
                 reason = self.interruption(job) or self._stale_after_reaction(job)
-                if limit is not None and 1000 * (now - job.queued) >= limit:
+                if self.expired(job, now):
                     reason = "expired"
                 elif dep and (
                     job.missing_parent or not parent

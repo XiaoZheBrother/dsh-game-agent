@@ -373,6 +373,10 @@ class Delegation:
         for job in [*self.rt.pending, self.rt.active]:
             if job is None or job.key == q.permit.key or claims.isdisjoint(job.plan.replaces):
                 continue
+            if (job is not self.rt.active and not job.selected and job.viewer is None
+                    and (job.withdrawn or (job.request.get("react") and self.rt.expired(job, self.rt.clock())))):
+                # The writer must still close the superseded job for the record.
+                continue
             if not self._may_yield(q, job, claims):
                 return "conflicting-order"
             if yielding is not None:
@@ -460,6 +464,23 @@ class Delegation:
             with rt.cv:
                 if reason := self._stale(q):
                     self._log(p, "ignored", reason=reason, question=q.serial)
+                    return
+                # Skip inference only for complete coverage from an eligible
+                # reaction or a more recent successful intervention. Never
+                # remove an alternative or change its meaning mid-ballot.
+                now = rt.clock()
+                fixed = [j for j in (*rt.pending, rt.active)
+                         if j and j.request.get("react") and j.ready_at is not None
+                         and not j.request.get("after") and not rt.interruption(j)
+                         and not rt._stale_after_reaction(j)
+                         and not rt.expired(j, now)]
+                prior = {x.key: x for k in q.changes if (x := rt.last_reaction.get(k))}
+                fixed.extend(j for j in prior.values() if j.completed_cursor > q.cursor)
+                if fixed and all(any(not j.plan.replaces.isdisjoint(claims) for j in fixed)
+                                 for _, _, claims in q.commands.values()):
+                    self._log(p, "covered", question=q.serial,
+                              reason="reserved-by-controller",
+                              by=[j.key for j in fixed if j.plan.replaces.intersection(q.changes)])
                     return
             packet = dict(
                 intent=p.spec.get("intent", ""),

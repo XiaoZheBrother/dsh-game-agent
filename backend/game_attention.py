@@ -10,6 +10,13 @@ from game_world import repeated_notice
 PROTOCOL = """本局持续采样，只有局势变化才需要下一轮。无需用短间隔轮询。空对象或 wait:{} 表示等相关变化。wait.stopOn 可订阅事件，wait.until 可写与 when.test 相同的公开事实判断，wait.durationMs 仅在确实需要定时复查时填写。wait.reviewMs 可指定无进展时的复查间隔。等候不会阻塞已授权动作，紧急变化或操作未达预期会打断等候。screen:true 是下一次唤醒时附图，不单独触发新轮。需要立即接着决策可用 wait.durationMs=0。note 供队友下次阅读；有新的紧急交接可同时给 notify:[对方分工名]。只交接信息，不能代别人下令。"""
 CONTROL = """你可以预先给多个有条件的 steps；同组互斥预案给每项同一个 branch 名，执行器空闲时按调度顺序选取一项当前满足条件的动作进入核验，其余作废。不同答复的分组独立。要等上一项回执和后续事实可用 after:"observed" + when。条件变化、过期、被覆盖只给回执，不从自然语言补出任何操作。localAttention 如有，仅供参考，是本机的观察排序与建议，不是事实或指令。"""
 
+CONTROL += (
+    "\n制定或调整打算时也可考虑突发变化。strategy.advice.contingencies 是可选想法，不代表授权或已执行。"
+    "是否采纳、何时调整由你决定。已确定的动作可提前交 react，尚需临场选择可按工具权限交给本地判断，"
+    "要自己重看可订阅变化或请求 consult。对照 outstanding、localControl（如有）、outcomes 和新观察。"
+    "没有实质变化时原计划可以继续，不按经过的时间重复下令。"
+)
+
 # The adapter decides which *observations* concern each role. No action policies here.
 ALWAYS = frozenset({"result", "viewer-command", "hud"})
 FAILURE = frozenset({"rejected", "partial", "not-sent", "unknown", "failed"})
@@ -92,6 +99,8 @@ class Watch:
         if kind == "local-return":
             return role.name == event["to"]
         if kind == "advice":
+            if role.controls and role.name in event.get("considerBy", ()):
+                return True
             return (role.controls and event.get("topic") != "strategy") or (explicit and kind in explicit)
         if kind in ("receipt", "progress-changed", "arrived"):
             if not self.loop.mine(key):
@@ -169,6 +178,10 @@ class Watch:
             if not sample or sample.world.get("terminal"):
                 return
             wake = self._scan(sample, stop, cursor, wait, direct)
+            if not wake and self.primary and self.rt.strategy_watch:
+                _, signal = self.rt.strategy_watch.due(sample)
+                if signal:
+                    wake = {"reason": "strategy-review", **signal}
             if (
                 not wake
                 and "until" in wait
