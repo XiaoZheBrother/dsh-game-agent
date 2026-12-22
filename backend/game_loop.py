@@ -131,7 +131,7 @@ def normalize_choice(value):
         type(value["validForMs"]) is not int or not 0 < value["validForMs"] <= 86400000
     ):
         raise ValueError("validForMs must be a positive duration in milliseconds")
-    if value.keys() & {"subject", "test", "afterMs", "event"}:
+    if value.keys() & {"subject", "subjects", "test", "afterMs", "event"}:
         raise ValueError("place the predicate inside the action's when")
     misplaced = value.keys() & {"stopOn", "react", "when", "expiresMs", "after", "cancelOn"}
     if misplaced and not value.get("method"):
@@ -597,7 +597,7 @@ class Loop:
                 if not validate:
                     raise ValueError("adapter does not support action extensions")
                 validate(item)
-            if item.keys() & {"subject", "test", "afterMs", "event"}:
+            if item.keys() & {"subject", "subjects", "test", "afterMs", "event"}:
                 raise ValueError("predicate outside when")
             if item.keys() & {"afterArrival", "afterObservation", "cancelOn", "arrivalRadius", "routeTail"}:
                 raise ValueError("reserved continuation fields")
@@ -624,7 +624,7 @@ class Loop:
                 "monitor", "wait", "speak", "observe", "screen", "consult", "guide",
                 "recall", "map", "history", "manual",
             }:
-                if item.get("react") or "test" in item.get("when", {}) or "subject" in item.get("when", {}):
+                if item.get("react") or item.get("when", {}).keys() & {"test", "subject", "subjects"}:
                     raise ValueError("reaction can only guard a queued operation")
                 if after in {"arrived", "observed"} or item.get("stopOn"):
                     raise ValueError("only queued actions have continuation conditions")
@@ -666,7 +666,7 @@ class Loop:
             game_conditions.validate_rule(rule, self.rt.driver)
             validate = getattr(self.rt.driver, "validate_condition", None)
             if rule and validate:
-                legacy = {k:v for k,v in rule.items() if k not in ("test", "subject")}
+                legacy = game_conditions.adapter_rule(rule)
                 if legacy:
                     validate(legacy)
             result.append(item)

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock
 from unittest.mock import patch as swap
 
+from game_conditions import event_matches
 from game_loop import Loop, for_actor, parse_choice
 from game_match_actor import MatchActor, TerraTask
 from game_realtime import (
@@ -223,7 +224,11 @@ class RealtimeTests(unittest.TestCase):
         ]
         b.world["owned"] = a.world["owned"] + [unit("15", x=7)]
         events = list(changes(a.world, b.world))
-        report = next(e for e in events if e["kind"] == "first-location")["units"]
+        arrival = next(e for e in events if e["kind"] == "first-location")
+        self.assertTrue(event_matches(arrival, {"event": "first-location", "subject": 15}))
+        self.assertTrue(event_matches(arrival, {"event": "first-location", "subjects": ["x", "15"]}))
+        self.assertFalse(event_matches(arrival, {"event": "first-location", "subjects": ["a", "b"]}))
+        report = arrival["units"]
         self.assertEqual(
             report,
             [

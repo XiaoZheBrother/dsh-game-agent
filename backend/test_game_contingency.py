@@ -51,9 +51,10 @@ def table(tmp_path):
         crew.join()
 
 
-def test_strategic_condition_is_not_a_grant_or_a_timer(table):
+@pytest.mark.parametrize("filter_by", [{"subject": "blue"}, {"subjects": ["red", "blue"]}])
+def test_strategic_condition_is_not_a_grant_or_a_timer(table, filter_by):
     t = table
-    clause = {"event": "damage", "subject": "blue"}
+    clause = {"event": "damage", **filter_by}
     plan = {"owner": "left", "if": "hazard", "consider": "choose a response"}
     t.answers.append({"goal": "test", "contingencies": [plan], "reviewOn": [clause]})
     t.observe()
@@ -183,6 +184,8 @@ def test_slow_plan_cannot_queue_a_blind_second_review(table):
 @pytest.mark.parametrize("bad", [
     {"reviewOn": [{"afterMs": 10000}]}, {"reviewOn": [{"event": "unknown"}]},
     {"reviewOn": [{"event": "damage", "method": "roll"}]},
+    {"reviewOn": [{"event": "damage", "subjects": []}]},
+    {"reviewOn": [{"event": "damage", "subjects": ["x"], "subject": "y"}]},
     {"contingencies": [{"owner": "voice", "if": "visible", "consider": "roll"}]},
     {"contingencies": [{"owner": "left", "if": "visible", "consider": "roll", "steps": []}]},
 ])

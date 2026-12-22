@@ -268,7 +268,7 @@ def changes(a, b):
         yield {"kind": "support-change"}
     nearby = list(nearby_facilities(x, y, b["frame"]))
     if nearby:
-        yield {"kind": "first-location", "units": nearby}
+        yield {"kind": "first-location", "ids": [row["unit"] for row in nearby], "units": nearby}
 
 
 def geometry(ids, view, include_visible=False):
@@ -596,7 +596,7 @@ class Ra2:
     @staticmethod
     def validate_condition(rule):
         game_conditions.validate_rule(rule)
-        allowed = {"event", "subject", "test", "afterMs", "product", "visible", "arrived", "radius", "units"}
+        allowed = {"event", "subject", "subjects", "test", "afterMs", "product", "visible", "arrived", "radius", "units"}
         if rule.keys() - allowed:
             raise ValueError(f"unsupported conditions {sorted(rule.keys() - allowed)}")
         if "product" in rule and (not isinstance(rule["product"], str) or not rule["product"].strip()):

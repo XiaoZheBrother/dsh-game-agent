@@ -27,7 +27,7 @@ class StrategyWatch:
             + (f"仍有分歧的选项只有 {roles.primary} 可选择是否交给本地 Qwen。" if local else "")
             + "outstanding 和 localControl 如有才是当前登记情况。"
             "另可选 reviewOn:[{event,subject?}]，任选事件 " + ",".join(sorted(self.events))
-            + "，subject 为可选单个 ID。任一条件新命中就重看一次，代替建议有效期内的例行复查。"
+            + "，可用 subject 指定单个 ID 或用 subjects 数组指定任一 ID。任一条件新命中就重看一次，代替建议有效期内的例行复查。"
             "reviewFor 是触发重看的历史信号，以最新现场为准。省略或空数组沿用一般观察。"
             + ('\n也可在 reviewOn 放 {"test":{"path":["字段","ID","属性"],"lte":数值}}，用公开事实从不成立到成立的变化。'
                '路径按可见信息填写。比较选 eq/ne/lt/lte/gt/gte，也可用 {"count":"集合名","where":测试,"gte":数量} 或 {"all":[测试,...]}、{"any":[测试,...]}。'
@@ -43,7 +43,7 @@ class StrategyWatch:
                     or row["owner"] not in self.owners):
                 raise ValueError("expected controller name, situation and suggestion")
         for rule in rules:
-            if (not isinstance(rule, dict) or set(rule) not in ({"event"}, {"event", "subject"}, {"test"})
+            if (not isinstance(rule, dict) or set(rule) not in ({"event"}, {"event", "subject"}, {"event", "subjects"}, {"test"})
                     or ("event" in rule and (not isinstance(rule["event"], str) or rule["event"] not in self.events))):
                 raise ValueError("expected a public event with optional subject or one test")
             game_conditions.validate_rule(rule, self.rt.driver)

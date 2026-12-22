@@ -115,12 +115,21 @@ def validate_rule(rule, provider=None):
         raise ValueError("condition must be a dictionary")
     if (
         provider is not None
-        and rule.keys() - {"event", "subject", "test", "afterMs"}
+        and rule.keys() - {"event", "subject", "subjects", "test", "afterMs"}
         and not callable(getattr(provider, "ready", None))
     ):
         raise ValueError("unsupported adapter condition")
-    if "subject" in rule and (not rule.get("event") or not key(rule["subject"])):
-        raise ValueError("subject needs an event and a single ID")
+    if rule.keys() & {"subject", "subjects"}:
+        event = rule.get("event")
+        if not isinstance(event, str) or not event.strip():
+            raise ValueError("subject filter needs an event")
+        if "subjects" in rule:
+            ids = rule["subjects"]
+            if ("subject" in rule or not isinstance(ids, list) or not ids
+                    or not all(key(i) for i in ids) or len(set(map(str, ids))) != len(ids)):
+                raise ValueError("subjects requires an event and distinct IDs instead of subject")
+        elif not key(rule["subject"]):
+            raise ValueError("subject needs an event and a single ID")
     if "test" in rule:
         if provider is not None and not callable(getattr(provider, "facts", None)):
             raise ValueError("game has no public facts")
@@ -130,15 +139,26 @@ def validate_rule(rule, provider=None):
 def event_matches(event, rule):
     if event["kind"] != rule["event"]:
         return False
-    return "subject" not in rule or any(str(i) == str(rule["subject"]) for i in event.get("ids", ()))
+    if "subjects" not in rule and "subject" not in rule:
+        return True
+    ids = event.get("ids")
+    if not isinstance(ids, (list, tuple, set, frozenset)):
+        return False
+    scope = set(map(str, rule["subjects"])) if "subjects" in rule else {str(rule["subject"])}
+    return any(key(i) and str(i) in scope for i in ids)
+
+
+def adapter_rule(rule):
+    """The runtime has already matched the event and its IDs in one observation."""
+    return {k: v for k, v in rule.items() if k not in ("test", "subject", "subjects")}
 
 
 def ready(rule, sample, driver):
     if "test" in rule and not matches(rule["test"], driver.facts(sample)):
         return False
-    legacy = {k: v for k, v in rule.items() if k not in ("test", "subject")}
+    legacy = adapter_rule(rule)
     return not legacy.keys() - {"event", "afterMs"} or driver.ready(legacy, sample)
 
 
 TOOLS = """即时反应是你自己提前授权的单次操作，思考中也能执行。决定好条件和动作时，可在对应步骤加 react:true 和 when。满足时优先执行一次，仍经游戏核对。步骤可设 expiresMs、stopOn，之后用 cancel:[待办ID] 撤销，修改时撤旧再交新。无需我替你选择条件或动作。未设则没有自动反应。
-when 字段同时成立才执行。event 是登记后新事件，可给 subject 指定事件中必须包含的对象 ID。test 是当前可观察事实，已满足也可立即触发。格式为 {"path":["字段", "ID", "属性"],"lte":数值}，路径按可用数据选用，比较选 eq/ne/lt/lte/gt/gte。可用 {"count":"集合名","where":单项测试,"gte":数量}，where 可省，或用 {"all":[测试,...]}、{"any":[测试,...]}。未知值不成立。条件只写在 when 内，不要把条件写在 plan 里代替授权。"""
+when 字段同时成立才执行。event 是登记后新事件，subject 指定事件对象 ID，也可改用 subjects 非空 ID 数组，命中任一即可。条件不改变动作对象。test 是当前可观察事实，已满足也可立即触发。格式为 {"path":["字段", "ID", "属性"],"lte":数值}，路径按可用数据选用，比较选 eq/ne/lt/lte/gt/gte。可用 {"count":"集合名","where":单项测试,"gte":数量}，where 可省，或用 {"all":[测试,...]}、{"any":[测试,...]}。未知值不成立。条件只写在 when 内，不要把条件写在 plan 里代替授权。"""

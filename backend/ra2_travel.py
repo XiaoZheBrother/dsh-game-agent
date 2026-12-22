@@ -52,7 +52,7 @@ def cell(value):
 def reject_nested_conditions(method, params):
     # These belong on the entire queued operation. A batch or building order
     # is one driver call, not a collection of individually armed reactions.
-    reserved = {"when", "react", "test", "subject", "afterMs", "expiresMs", "event",
+    reserved = {"when", "react", "test", "subject", "subjects", "afterMs", "expiresMs", "event",
                 "after", "afterArrival", "afterObservation", "routeTail", "cancelOn", "membersFrom",
                 "boundMembers", "branch", "locate"}
     for name in ("orders", "afterOrders"):

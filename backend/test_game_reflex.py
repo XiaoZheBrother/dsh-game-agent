@@ -63,6 +63,69 @@ def test_subject_must_match_same_event(desk):
     assert rt.execute_one() and jobs[0].finished.is_set()
 
 
+def test_any_named_subject_triggers_one_direct_action_on_the_same_new_event(desk):
+    loop = active(desk)
+    rt = desk.rt
+    rt.emit("change", ids=["a"])
+    jobs, _, _ = loop.issue(
+        parse_choice('{"method":"roll","react":true,"when":{"event":"change","subjects":["a",2]}}'),
+        rt.latest,
+    )
+    rt.emit("change", ids=["else"])
+    rt.emit("other", ids=["a"])
+    assert not rt.execute_one()
+    rt.emit("change", ids=["else", "2"])
+    assert rt.execute_one() and jobs[0].receipt["status"] == "submitted"
+    rt.emit("change", ids=["a", 2])
+    assert not rt.execute_one()
+
+
+def test_multi_subject_condition_in_group_order_survives_preflight(desk):
+    from ra2_realtime import Ra2
+    from ra2_travel import expand_steps
+
+    loop = active(desk)
+    loop.tools.expand_steps = expand_steps
+    loop.tools.supported_events = {"damage"}
+    desk.table.validate_condition = Ra2.validate_condition
+
+    def move(x, y):
+        return {"method": "order-group", "params": {
+            "action": "move", "units": ["a", "b"], "cell": {"x": x, "y": y}}}
+
+    condition = {"event": "damage", "subjects": ["a", "b"]}
+    commands = [move(43, 51), dict(move(51, 54), react=True, when=condition, expiresMs=45000)]
+    compiled = loop.executable_steps(commands)
+    assert len(compiled) == 2 and compiled[1]["when"] == condition
+    assert compiled[1]["params"] == move(51, 54)["params"]
+    Ra2.validate_condition(compiled[1]["when"])
+
+
+@pytest.mark.parametrize("rule", [
+    {"subjects": ["a"]},
+    {"event": "change", "subjects": []},
+    {"event": "change", "subjects": [True]},
+    {"event": "change", "subjects": [1, "1"]},
+    {"event": "change", "subjects": "a"},
+    {"event": "change", "subject": "b", "subjects": ["a"]},
+])
+def test_malformed_subject_filter_cannot_issue_part_of_the_batch(desk, rule):
+    loop = active(desk)
+    with pytest.raises(ValueError):
+        loop.issue({"steps": [{"method": "roll"}, {"method": "roll", "when": rule}]}, desk.rt.latest)
+    assert not desk.rt.by_id
+
+
+def test_subjects_are_only_allowed_in_a_queued_actions_condition(desk):
+    loop = active(desk)
+    with pytest.raises(ValueError):
+        loop.executable_steps([{"method": "roll", "subjects": ["a"]}])
+    with pytest.raises(ValueError):
+        loop.executable_steps([{"method": "wait", "when": {"event": "change", "subjects": ["a"]}}])
+    with pytest.raises(ValueError):
+        parse_choice('{"method":"roll","subjects":["a"]}')
+
+
 def test_front_can_enter_when_speech_is_retrying_even_with_passive_waiter(desk):
     loop = active(desk)
     pool = loop.admission
@@ -283,6 +346,8 @@ def test_misplaced_test_and_nested_condition_fail_closed(desk):
         {"method": "roll", "react": True, "when": {"event": "change"}, "subject": "x"},
         {"method": "act", "params": {"action": "move", "react": True, "when": {"event": "change"}}},
         {"method": "batch", "params": {"orders": [{"action": "move", "when": {"event": "change"}}]}},
+        {"method": "batch", "params": {"orders": [{"action": "move", "subjects": ["x"]}]}},
+        {"method": "act", "params": {"action": "move", "subjects": ["x"]}},
         {
             "method": "place-building",
             "params": {"afterOrders": [{"action": "produce", "when": {"event": "change"}}]},

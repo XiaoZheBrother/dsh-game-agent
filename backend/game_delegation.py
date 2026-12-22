@@ -170,12 +170,7 @@ class Delegation:
         rule = spec.get("when")
         if not isinstance(rule, dict) or not rule or rule.keys() - {"event", "subject", "subjects", "test"}:
             raise ValueError("delegate.when requires a public event or test")
-        if "subjects" in rule:
-            ids = rule["subjects"]
-            if ("event" not in rule or "subject" in rule or not isinstance(ids, list) or not ids
-                    or not all(game_conditions.key(i) for i in ids) or len(set(map(str, ids))) != len(ids)):
-                raise ValueError("subjects requires an event and distinct IDs instead of subject")
-        game_conditions.validate_rule({k: v for k, v in rule.items() if k != "subjects"}, self.rt.driver)
+        game_conditions.validate_rule(rule, self.rt.driver)
         if "event" in rule and rule["event"] not in self.adapter.events:
             raise ValueError("unsupported local event")
         options = spec.get("options")
