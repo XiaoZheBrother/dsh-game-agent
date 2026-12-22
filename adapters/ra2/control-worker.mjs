@@ -2,6 +2,7 @@
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { appendFileSync, existsSync } from 'node:fs';
 import { submitPlayerOrder } from './player-link.mjs';
 
@@ -16,6 +17,8 @@ let refused = false;
 let session = '';
 let req = null;
 let settled = [];
+let reviewed = null;
+let denied = false;
 const parentPid = process.ppid;
 let closed = false;
 process.stdin.on('end', () => {closed=true});
@@ -39,6 +42,15 @@ client.request = async function (method, params) {
   if (method === 'command') {
     if (!canWrite()) throw new Error(req.deadline != null && Date.now() >= req.deadline ? 'expired' : 'controller stopped');
     if (busy || params.sessionId !== session) throw new Error('Pending or foreign request');
+    if (req.reviewOrder) {
+      const { sessionId, observedFrame, commandId, ...actual } = params;
+      if (reviewed === null || reviewed !== observedFrame || !commandId ||
+          sessionId !== req.session || !isDeepStrictEqual(actual, req.params)) {
+        denied = true;
+        throw new Error('No matching reviewed order');
+      }
+      reviewed = null;
+    }
     refused = false;
     log({phase:'send', request:req.id, params});
     if (!canWrite()) {
@@ -51,6 +63,16 @@ client.request = async function (method, params) {
   try {
     const read = async () => {
       const value = await send(method, params);
+      if (method === 'observe' && req.reviewOrder) {
+        // Review every intermediate observation, including ControlClient.command's
+        // last read. A transient loss of control cannot be reversed by a later read.
+        if (req.method !== 'order-group' || !Number.isInteger(value?.frame) ||
+            value.sessionId !== session || !(await approve(value))) {
+          denied = true;
+          throw new Error('Native observation failed delegation review');
+        }
+        reviewed = value.frame;
+      }
       if (method === 'commandStatus' &&
           ((value?.commandId !== undefined && value.commandId !== params.commandId) ||
            (value?.sessionId !== undefined && value.sessionId !== params.sessionId))) {
@@ -131,6 +153,8 @@ reply({ready:true});
 for await (const line of input) {
   const events=[];
   settled=[];
+  reviewed=null;
+  denied=false;
   let result;
   try {
     req=JSON.parse(line);
@@ -140,7 +164,7 @@ for await (const line of input) {
     result = await perform(req.method,req.params,e=>events.push(safe(e)));
   } catch (err) {
     const partial=events.some(e=>e.event==='building-confirmed')||settled.some(c=>c.state==='submitted');
-    const stopped = !busy && !settled.length && !canWrite();
+    const stopped = !busy && !settled.length && (denied || !canWrite());
     result={status:partial?'partial':stopped?'not-sent':'rejected', reason:String(err.message).slice(0,420)};
   }
   // If the transport failed at the write boundary only inspect its original ID.

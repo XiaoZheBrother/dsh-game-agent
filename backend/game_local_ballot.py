@@ -51,7 +51,7 @@ class Ballot:
     scene: dict
     fallback: str
 
-    def balanced(self, pick, recalls=()):
+    def balanced(self, pick, recalls=(), *, rotations=6):
         scene = dict(self.scene)
         instruction = self.instruction
         if recalls:
@@ -61,7 +61,7 @@ class Ballot:
         # All positions, including the middle and the non-actions. Large menus get
         # evenly spaced permutations to bound latency; we never drop options.
         keys = list(self.choices)
-        count = min(len(keys), 6)
+        count = min(len(keys), rotations)
         offsets = [i * len(keys) // count for i in range(count)]
         counts = Counter()
         for off in offsets:
@@ -88,6 +88,44 @@ class Ballot:
         return Selection(self.mapping[winner] if agreed else self.fallback, trace)
 
 
+@dataclass(frozen=True)
+class TaskBallot:
+    """One vote per verb, then (when necessary) a separate argument vote.
+
+    Both run under the same local slot, time budget, and public snapshot.
+    Neither an unresolved vote nor a majority for the verb can select a point.
+    """
+    scene: dict
+    options: dict
+    labels: dict
+
+    def balanced(self, pick, recalls=()):
+        groups = {}
+        for token, params in self.options.items():
+            groups.setdefault(params["action"], []).append(token)
+        choices = {}
+        for verb in sorted(groups):
+            keys = groups[verb]
+            choices[verb] = self.labels[keys[0]] if len(keys) == 1 else f"可另选{len(keys)}种参数"
+        choice = self._ballot(self.scene, choices, {v: v for v in choices}).balanced(pick, recalls)
+        if choice in ("X", "Y"):
+            return choice
+        keys = groups[choice]
+        if len(keys) == 1:
+            return Selection(keys[0], choice.audit)
+        mapping = {f"p{i}": k for i, k in enumerate(keys, 1)}
+        args = {p: self.labels[k] for p, k in mapping.items()}
+        scene = dict(self.scene, 待定参数的动作=str(choice))
+        arg = self._ballot(scene, args, mapping).balanced(pick, recalls, rotations=4)
+        return Selection(str(arg), dict(arg.audit, verb=str(choice), verbBallot=choice.audit))
+
+    @staticmethod
+    def _ballot(scene, choices, mapping):
+        choices.update({"continue": "不下新令", "defer": "交还判断"})
+        mapping.update({"continue": "X", "defer": "Y"})
+        return Ballot(CONTROL, "root ::= " + _terms(choices), mapping, "可选操作", choices, scene, "Y")
+
+
 def _subject_key(params):
     point = params.get("cell")
     if isinstance(point, dict) and type(point.get("x")) is type(point.get("y")) is int:
@@ -111,6 +149,11 @@ def authorization(packet, present=None):
     if labels.keys() != options.keys():
         raise ValueError("incomplete option presentation")
     verbs = [p["action"] for p in options.values()]
+    if packet.get("scope") and len(set(verbs)) < len(verbs):
+        if any(not isinstance(v, str) or not re.fullmatch("[a-z][a-z0-9_-]{0,31}", v)
+               or v in ("continue", "defer") for v in verbs):
+            raise ValueError("invalid task verb")
+        return TaskBallot(scene, options, labels)
     mapping, choices = {}, {}
     for letter, params in options.items():
         name = params["action"]

@@ -1,0 +1,198 @@
+"""Project a player's live permissions onto RA2 controls, without choosing a tactic."""
+
+from ra2_attention import entities, distance
+from ra2_travel import cell
+from game_task_rules import AmbiguousScope
+
+TRAVEL = frozenset({"move", "attack-move"})
+RANGED = TRAVEL | {"attack"}
+HELP = (
+    "scope:{units,actions,radius?,mode?}。units 为明确的己方机动单位ID字符串数组，"
+    "actions 为允许的动作名数组，均从上述可用范围选。默认全组，mode:affected 只允许命中事件的对应成员单独行动。"
+    "有移动或攻击须给正整数 radius，所选目的地或当前可见敌人的格距不得超出任一执行者的该半径。"
+    "半径约束每次点选，不保证游戏寻路或追击范围。"
+)
+
+
+def _distinct(v):
+    return (
+        isinstance(v, list)
+        and bool(v)
+        and all(isinstance(s, str) and s.strip() for s in v)
+        and len(v) == len(set(v))
+    )
+
+
+def groups(scope, rule, allowed):
+    if scope.keys() - {"units", "actions", "radius", "mode"}:
+        raise ValueError("unknown scope field")
+    units, actions = scope.get("units"), scope.get("actions")
+    if not _distinct(units) or len(units) > 64:
+        raise ValueError("expected distinct explicitly controlled members")
+    if not _distinct(actions) or not set(actions) <= allowed:
+        raise ValueError("expected distinct allowed actions")
+    if RANGED.intersection(actions):
+        if type(scope.get("radius")) is not int or not 1 <= scope["radius"] <= 65535:
+            raise ValueError("ranged actions need positive radius")
+    elif "radius" in scope:
+        raise ValueError("radius does not constrain an unpositioned action")
+    mode = scope.get("mode", "group")
+    if mode == "group":
+        return [scope]
+    if mode != "affected" or "event" not in rule:
+        raise ValueError("affected requires an event, otherwise choose group")
+    return [dict(scope, units=[uid], pool=tuple(units)) for uid in units]
+
+
+def _eligible(scope, event):
+    if "pool" not in scope:
+        return 1
+    hit = set(map(str, event.get("ids", ()))) & set(scope["pool"])
+    return len(hit) if scope["units"][0] in hit else 0
+
+
+def _dest(scope, point, origin):
+    return all(distance(point, src) <= scope["radius"] for src in origin)
+
+
+def _points(scope, view):
+    mine = entities(view, "owned")
+    return [cell(mine[k]["cell"]) for k in scope["units"]]
+
+
+def _visible_enemy(target, group, limit):
+    return (
+        target.get("relation") == "enemy"
+        and target.get("cell")
+        and all(distance(cell(target["cell"]), p) <= limit for p in group)
+    )
+
+
+def contains(scope, command, event, view):
+    """Check the concrete command again, including a moving target, on every fresh observation."""
+    params = command["params"]
+    action = params.get("action")
+    if (
+        command["method"] != "order-group"
+        or not _eligible(scope, event)
+        or params.get("units") != scope["units"]
+        or action not in scope["actions"]
+    ):
+        return False
+    keys = {"action", "units"}
+    try:
+        if action in TRAVEL:
+            return params.keys() == keys | {"cell"} and _dest(
+                scope, cell(params["cell"]), _points(scope, view)
+            )
+        if action == "attack":
+            return params.keys() == keys | {"target"} and bool(
+                _visible_enemy(
+                    entities(view, "entities")[params["target"]],
+                    _points(scope, view),
+                    scope["radius"],
+                )
+            )
+        return params.keys() == keys
+    except (TypeError, KeyError, ValueError):
+        return False
+
+
+def _directions(scope, points, before, room):
+    # A single group click must fit everyone's envelope. Sample its boundary
+    # symmetrically. Previously observed ground is an alternative, not a safe zone.
+    r = scope["radius"]
+    low = {k: max(0, max(p[k] for p in points) - r) for k in ("x", "y")}
+    high = {k: min(p[k] for p in points) + r for k in ("x", "y")}
+    if any(low[k] > high[k] for k in low):
+        return []
+    center = {k: sum(p[k] for p in points) // len(points) for k in low}
+    unique = []
+
+    def add(p):
+        if (
+            p not in unique
+            and p not in points
+            and all(low[k] <= p[k] <= high[k] for k in low)
+        ):
+            unique.append(p)
+
+    edges = {-1: low, 0: center, 1: high}
+    for dx, dy in (
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+    ):
+        add(dict(x=edges[dx]["x"], y=edges[dy]["y"]))
+    if before:
+        old = entities(before.world, "owned")
+        for uid in scope["units"]:
+            if old.get(uid, {}).get("cell"):
+                add(cell(old[uid]["cell"]))
+    # Offer nearer destinations too, without ranking one direction by enemy or mission.
+    if r > 1:
+        for p in unique[:8]:
+            add({k: (p[k] + center[k]) // 2 for k in low})
+    return unique[:room]
+
+
+def proposals(scope, event, sample, before, maximum):
+    """Verb families share the finite, grammar-bounded ballot. No inferred authority."""
+    matched = _eligible(scope, event)
+    if not matched:
+        return
+    actions = scope["actions"]
+    points = _points(scope, sample.world) if RANGED.intersection(actions) else []
+    units = scope["units"]
+    options = {a: [] for a in sorted(actions)}
+    for action in options:
+        base = dict(action=action, units=list(units))
+        if action == "attack":
+            seen = entities(sample.world, "entities")
+            near = [
+                (max(distance(u["cell"], p) for p in points), k)
+                for k, u in seen.items()
+                if u.get("owner") != sample.world["player"]
+                and k not in units
+                and _visible_enemy(u, points, scope["radius"])
+                and u.get("health", 1) > 0
+            ]
+            options[action] = [dict(base, target=i) for _, i in sorted(near)[:maximum]]
+        elif action in TRAVEL:
+            options[action] = [
+                dict(base, cell=p) for p in _directions(scope, points, before, maximum)
+            ]
+        else:
+            options[action] = [base]
+    capacity = maximum // matched
+    # Do not privilege the first direction when several subjects change together.
+    # Complete cardinal/diagonal rings or leave the call to the owner.
+    reserved = sum(
+        min(4, len(v)) if a in TRAVEL else int(bool(v)) for a, v in options.items()
+    )
+    if reserved > capacity:
+        raise AmbiguousScope("too many simultaneous actions for this local ballot")
+    if "attack" in options:
+        options["attack"] = options["attack"][
+            : capacity - reserved + int(bool(options["attack"]))
+        ]
+    for action in sorted(TRAVEL & options.keys()):
+        count = len(options[action])
+        if count > 4:
+            moving = len(TRAVEL & options.keys())
+            fixed = sum(len(v) for a, v in options.items() if a not in TRAVEL)
+            budget = (capacity - fixed) // moving
+            cap = next((size for size in (16, 12, 8, 4) if size <= budget), 0)
+            options[action] = options[action][:cap]
+    for i in range(maximum):
+        for batch in options.values():
+            if not capacity:
+                return
+            if i < len(batch):
+                yield batch[i]
+                capacity -= 1

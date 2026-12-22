@@ -154,6 +154,7 @@ class Writer:
                         "method": method,
                         "params": params,
                         "deadline": deadline_ms,
+                        "reviewOrder": method == "order-group" and review is not None,
                     }
                 )
                 + "\n"
@@ -162,7 +163,7 @@ class Writer:
             reply = self.get(120)
             if reply.get("id") != rid:
                 raise ConnectionError("command reply ID mismatch")
-            if method == "player-order" and "reviewFrame" in reply:
+            while method in ("player-order", "order-group") and "reviewFrame" in reply:
                 ok = review is not None and not self.stopped.is_set() and review(reply["reviewFrame"])
                 if still_current is not None and not still_current():
                     ok = False
@@ -583,6 +584,8 @@ class Ra2:
                 if event["kind"] in ("damage", "roster-left"):
                     before = indexes(old.world)[0]
                     event["kinds"] = sorted({before[i].get("kind", "") for i in event["ids"]})
+                    if len(event["kinds"]) > 1:
+                        event["memberKinds"] = {i: before[i].get("kind", "") for i in event["ids"]}
         return signals
 
     @staticmethod
@@ -686,7 +689,7 @@ class Ra2:
                     "reason": "stale preflight observation",
                     "checkedFrame": v.get("frame"),
                 }
-            if request.get("delegated") and hasattr(remaining_ms, "check_sample"):
+            if hasattr(remaining_ms, "check_sample"):
                 reason = remaining_ms.check_sample(Sample(origin.session, v["frame"], v))
                 if reason:
                     return {"status": "not-sent", "reason": reason, "checkedFrame": v["frame"]}
@@ -861,9 +864,28 @@ class Ra2:
                 requested.append(p["target"]["id"])
             return len(still_visible(visible, indexes(view)[1], requested)) == len(requested)
 
+        approved_frame = v["frame"]
+
+        def review_scope(view):
+            nonlocal approved_frame
+            try:
+                if (view.get("sessionId") != origin.session or type(view.get("frame")) is not int
+                        or not hasattr(remaining_ms, "check_sample")):
+                    return False
+                current = Sample(origin.session, view["frame"], view)
+                if remaining_ms.check_sample(current) or current.tick < approved_frame:
+                    return False
+                ra2_delegation.preflight(request, view)
+                approved_frame = current.tick
+                return True
+            except (KeyError, TypeError, ValueError, AttributeError):
+                return False
+
         try:
             if method == "player-order":
                 result = self._write(origin.session, method, p, remaining_ms, review=review)
+            elif method == "order-group" and (request.get("delegated") or {}).get("via") == "qwen-mission":
+                result = self._write(origin.session, method, p, remaining_ms, review=review_scope)
             else:
                 result = self._write(origin.session, method, p, remaining_ms)
         except (OSError, queue.Empty, KeyError, ValueError, TypeError, RuntimeError) as exc:
@@ -880,7 +902,7 @@ class Ra2:
             result.update(verified=False, requestedFactory=k)
         if interactions:
             result = dict(result, verified=False, requestedInteractions=interactions)
-        checked = v["frame"]
+        checked = approved_frame
         if method == "player-order":
             checked = max(checked, result.get("selectionFrame", 0), result.get("clickFrame", 0))
         receipt = dict(receipt_summary(result), checkedFrame=checked)

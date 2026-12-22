@@ -13,13 +13,13 @@ import sqlite3
 from threading import Lock
 
 from game_local_memory import _native, _text
+import game_shadow
 
 
 BRIEF = (
     "在你的职责内，本地 Qwen 是可以分工的副官。你思考时现场仍在变化，它可以并行工作。"
-    "权衡等你下一次判断的代价与委托风险。若机会可能先消失，优先考虑提前分工。"
-    "动作已能确定可直接预设；需要结合届时情况挑选时，可给副官一组你认可的备选。"
-    "它能在这些选项间判断、暂不行动或交还。你决定是否授权、对象、条件、选项、期限、次数和撤回时机。"
+    "你可以自行动手、直接预设、提供备选，或在支持 scope 时按任务划定权限，由副官当场选择具体动作和参数。"
+    "它也可以暂不行动或交还。你决定是否授权、对象、条件、范围、期限、次数和撤回时机。"
     "结合实际回执和新观察，自主决定保留、扩大、缩小或收回。"
     "localControl.paceMs 是本局最近最多31次实测 [中位毫秒,样本数]，缺项表示缺数据。"
     "turn 是本人整轮耗时，suggest 为副官建议计算，toAdvice 从观察到建议生成，choose 是受托选择计算，"
@@ -119,6 +119,14 @@ def clean_summary(data):
             ):
                 return None
         clean[k] = deepcopy(part)
+    if "windows" in data:
+        windows = data["windows"]
+        if (not isinstance(windows, dict) or windows.keys() != game_shadow.windows([]).keys()
+                or not all(type(v) is int and 0 <= v <= 10_000_000 for v in windows.values())
+                or not (max(windows["earlierInput"], windows["earlierCandidate"])
+                        <= windows["earlierOpinion"] <= windows["leftWithoutOrder"] <= windows["incidents"])):
+            return None
+        clean["windows"] = dict(windows)
     return clean
 
 
@@ -260,6 +268,7 @@ class Cooperation:
             BRIEF
             + "\n以往同配置协作记录。自身复盘为当时判断，未验证。qwen 是副官受托，"
             "fixed 为独立直接预案。armed 为登记次数，submitted 为有提交回执，缺项无样本。\n"
+            + (game_shadow.LABELS if any("windows" in p for p in self.previous) else "")
             + json.dumps(self.previous, ensure_ascii=False, separators=(",", ":"))
         )
 

@@ -582,7 +582,7 @@ class Runtime:
                         return 0
                 return None if ttl is None else ttl - (self.clock() - job.queued) * 1000
 
-            if job.clearance and self.delegation:
+            if self.delegation and (job.clearance or self.delegation.active):
                 def check_sample(current):
                     with self.cv:
                         if self.end.is_set() or self.active is not job or current.session != job.origin.session:
@@ -590,7 +590,9 @@ class Runtime:
                         # A read can contain a real termination edge even
                         # after the sampler advanced or a direct order won.
                         superseded = current.tick < self.latest.tick
-                        end = self.delegation.recheck_end(job, latest if superseded else self.latest, current)
+                        end = self.delegation.preflight(job, latest if superseded else self.latest, current)
+                        if not job.clearance:
+                            return job.withdrawn or end
                         return job.withdrawn or end or (
                             "preflight observation superseded" if superseded else self.interruption(job)
                         )

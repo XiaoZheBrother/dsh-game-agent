@@ -71,7 +71,9 @@ def lab(tmp_path):
     rt.publish(news(1))
     driver.check = NS(read=lambda *_: rt.latest.world)
 
-    def write(s, m, p, fn):
+    def write(s, m, p, fn, *, review=None):
+        if review and not review(driver.check.read("observe")):
+            return dict(status="not-sent")
         assert fn() is None or fn() > 0
         writes.append((s, m, p))
         return dict(status="submitted", frame=rt.latest.tick)

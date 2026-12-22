@@ -774,12 +774,17 @@ def run_owned(args):
                     from game_local_memory import remember_cases
                     evidence = game_response_review.collect(
                         root, sample.session, incidents={"damage"}, left="roster-left",
+                        recipient=crew.board.roles.primary,
+                        eligible=lambda e, uid: e.get("kinds") != ["building"]
+                        and e.get("memberKinds", {}).get(uid) != "building",
                         subjects=lambda req: subjects(req.get("params", {}))
                         if req.get("method") in ("act", "order-group", "garrison", "repair-bridge") else (),
                     )
                     evidence["shown"] = game_response_review.examples(evidence)
                     tested = game_response_review.trials(shared_book, book.game, tools.local_book, sample.session, root)
                     teamwork = cooperation.summary() if cooperation else None
+                    if teamwork:
+                        teamwork["windows"] = evidence["windows"]
                     atomic(root / "应变复盘证据.json", dict(evidence, tested=tested, cooperation=teamwork))
                     if evidence["shown"] or tested or teamwork:
                         controller = crew.loops[crew.board.roles.primary]

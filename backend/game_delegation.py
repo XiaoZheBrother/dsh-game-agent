@@ -1,7 +1,7 @@
-"""Match-scoped revocable options for an event-driven controller.
+"""Match-scoped revocable options and task boundaries for an event-driven controller.
 
 The local model never gets a driver. A release is one letter on an actor-authored
-menu. All changes to the ledger, including withdrawals, share Runtime.cv with
+menu or a verified action within an explicit live scope. All changes share Runtime.cv with
 the one native writer. Only inference runs outside that lock.
 """
 
@@ -50,6 +50,7 @@ class Permit:
     deadline: float
     cursor: int
     bindings: list
+    admitted: int = 0
     used: int = 0
     level: bool = False
     dropped: set = field(default_factory=set)
@@ -89,7 +90,10 @@ class Delegation:
         self.book = book
         self.cooperation = cooperation or game_cooperation.Cooperation()
         self.choose, self.adapter, self.ttl = choose, adapter, ttl
-        self.instructions = (self.cooperation.intro() + "\n" + HELP + game_task_rules.MENU
+        self.has_scope = all(callable(getattr(adapter, k, None))
+                             for k in ("bind_scope", "expand_scope", "within_scope"))
+        menu = game_task_rules.menu(adapter.scope_help if self.has_scope else None)
+        self.instructions = (self.cooperation.intro() + "\n" + HELP + menu
                              + game_task_rules.GUIDE + "\n" + adapter.help)
         self.checks = game_task_rules.Checks()
         # The same concise contract survives compaction and in-flight updates.
@@ -99,12 +103,13 @@ class Delegation:
             "when 用 {event,subject?,test?} 或 {test}，单个 subject 可换 subjects 数组。"
             "interruptRoute:true 允许中断同成员未发的后续路点，默认不打断。revoke:[id] 撤回，[\"*\"] 全收回。"
             + getattr(adapter, "option_format", "")
-            + game_task_rules.MENU
+            + menu
         )
         self.active, self.changes, self.keys = {}, {}, {}
         self.history, self.pending = deque(maxlen=4), deque()
         self.serial = 0
         self.stopping = False
+        self.checked = None
         self.worker = threading.Thread(target=self._run, name="local-choice", daemon=True)
 
     def bind(self, board):
@@ -175,8 +180,12 @@ class Delegation:
                 view["checks"] = list(self.checks.recent)
             return view
 
-    def _compile(self, role, spec, origin, step):
+    def _compile(self, role, spec, origin, step, *, mission=False):
         fields = {"id", "when", "uses", "durationMs", "options", "intent", "interruptRoute"}
+        if mission:
+            if not self.has_scope:
+                raise ValueError("adapter does not support task scopes")
+            fields = fields - {"options"} | {"scope"}
         if not isinstance(spec, dict) or spec.keys() - fields:
             raise ValueError("unknown delegation fields")
         if type(spec.get("interruptRoute", False)) is not bool:
@@ -194,10 +203,17 @@ class Delegation:
         game_conditions.validate_rule(rule, self.rt.driver)
         if "event" in rule and rule["event"] not in self.adapter.events:
             raise ValueError("unsupported local event")
-        options = spec.get("options")
-        if not isinstance(options, list) or not 1 <= len(options) <= len(LETTERS):
-            raise ValueError("expected 1..16 specific local options")
-        bindings = [self.adapter.bind(opt, rule, origin, self.rt.latest) for opt in options]
+        if mission:
+            if not isinstance(spec.get("scope"), dict) or not spec["scope"]:
+                raise ValueError("explicit task scope required")
+            bindings = self.adapter.bind_scope(deepcopy(spec["scope"]), rule, origin, self.rt.latest)
+            if not isinstance(bindings, list) or not bindings:
+                raise ValueError("no eligible task members")
+        else:
+            options = spec.get("options")
+            if not isinstance(options, list) or not 1 <= len(options) <= len(LETTERS):
+                raise ValueError("expected 1..16 specific local options")
+            bindings = [self.adapter.bind(opt, rule, origin, self.rt.latest) for opt in options]
         return Permit(
             deepcopy(spec),
             role.name,
@@ -205,6 +221,7 @@ class Delegation:
             self.rt.clock() + spec["durationMs"] / 1000,
             len(self.rt.events),
             bindings,
+            admitted=self.rt.latest.tick,
         )
 
     def update(self, role, answer, origin, step, cursor):
@@ -233,12 +250,12 @@ class Delegation:
                 compiled = game_task_rules.task(raw, self.rt.driver, self.adapter.events)
                 if "until" in raw and not callable(getattr(self.rt.driver, "preflight_events", None)):
                     raise ValueError("adapter cannot recheck task completion before sending")
-                p = self._compile(role, compiled, origin, step)
+                p = self._compile(role, compiled, origin, step, mission="scope" in raw)
                 if game_task_rules.ended(raw, self.rt.driver, self.rt.latest, self.rt.events[cursor:]):
                     raise ValueError("task end already observed")
                 p.spec = deepcopy(raw)
                 p.lesson_source = game_task_rules.freeze(p.spec, self.book)
-                p.via = "direct-task" if "do" in raw else "qwen-task"
+                p.via = "qwen-mission" if "scope" in raw else "direct-task" if "do" in raw else "qwen-task"
                 new.append(p)
             if len(set(p.name for p in new)) != len(new):
                 raise ValueError("ambiguous duplicate grant")
@@ -281,6 +298,51 @@ class Delegation:
         rule = p.spec["when"]
         return "test" not in rule or game_conditions.matches(rule["test"], self.rt.driver.facts(sample))
 
+    def _narrow(self, p, sample):
+        """Observations can only remove bindings and in-flight choices; never restore."""
+        lost = [n for n, b in enumerate(p.bindings)
+                if n not in p.dropped and not self.adapter.owned(b, sample)]
+        p.dropped.update(lost)
+        q = p.inquiry
+        if q:
+            level = self._condition(p, sample)
+            for letter in q.commands:
+                if not level or not self._eligible(q, letter, sample):
+                    q.invalid.add(letter)
+        if p.key:
+            job = self.rt.by_id[p.key]
+            if reason := job.clearance():
+                self.rt.cancel({p.key}, reason)
+        for n in lost:
+            self._log(p, "scope-lost", option=n + 1, notice=True)
+        if len(p.dropped) == len(p.bindings):
+            self._drop(p, "lost-control")
+
+    def preflight(self, job, previous, current):
+        """A writer-only snapshot can invalidate any older permit, never trigger a new task."""
+        if current.world.get("terminal"):
+            self.revoke_all("match-end")
+            return "match-end"
+        backwards = self.checked and current.tick < self.checked.tick
+        if self.checked and previous.tick < self.checked.tick <= current.tick:
+            previous = self.checked
+        if self.checked is None or self.checked.tick <= current.tick:
+            self.checked = current
+        for p in list(self.active.values()):
+            if p.admitted > current.tick:
+                continue
+            try:
+                if "until" in p.spec:
+                    events = self.rt.driver.preflight_events(previous, current) if "event" in p.spec["until"] else ()
+                    if game_task_rules.ended(p.spec, self.rt.driver, current, events):
+                        self._drop(p, "until", checkedFrame=current.tick)
+                        continue
+                self._narrow(p, current)
+            except (ValueError, KeyError, AttributeError, IndexError, TypeError, OverflowError):
+                self._drop(p, "unverified-task-end", checkedFrame=current.tick)
+        if job.clearance:
+            return job.withdrawn or ("older native frame" if backwards else self.recheck_end(job, previous, current))
+
     def recheck_end(self, job, previous, current):
         """Use public observations only. Called under the writer lock, including before journal I/O."""
         source = self.keys.get(job.key)
@@ -289,11 +351,11 @@ class Delegation:
         p = self.active.get(source["id"])
         if not p or p.key != job.key:
             return "no-longer-authorized"
-        if "until" not in p.spec:
-            return None
         try:
-            events = self.rt.driver.preflight_events(previous, current) if "event" in p.spec["until"] else ()
+            events = self.rt.driver.preflight_events(previous, current) if "event" in p.spec.get("until", {}) else ()
             if not game_task_rules.ended(p.spec, self.rt.driver, current, events):
+                if p.via == "qwen-mission" and not self._eligible(p.inquiry, source["choice"], current):
+                    return "task scope changed"
                 return None
             reason = "until"
         except (ValueError, KeyError, AttributeError, IndexError, TypeError, OverflowError):
@@ -304,33 +366,24 @@ class Delegation:
     def observe(self, sample, events):
         """Called only on a new sample. No network, observation or game call here."""
         before, self.previous = self.previous, sample
+        terminal_events = events
+        if self.checked and self.checked.tick <= sample.tick:
+            if before and before.tick < self.checked.tick and hasattr(self.rt.driver, "preflight_events"):
+                terminal_events = [*events, *self.rt.driver.preflight_events(self.checked, sample)]
+            self.checked = None
         for p in list(self.active.values()):
             try:
                 if self.rt.clock() >= p.deadline:
                     self._drop(p, "expired")
                     continue
-                if game_task_rules.ended(p.spec, self.rt.driver, sample, events):
+                if game_task_rules.ended(p.spec, self.rt.driver, sample, terminal_events):
                     self._drop(p, "until")
                     continue
-                for n, b in enumerate(p.bindings):
-                    if n not in p.dropped and not self.adapter.owned(b, sample):
-                        p.dropped.add(n)
-                        self._log(p, "scope-lost", option=n + 1, notice=True)
-                if len(p.dropped) == len(p.bindings):
-                    self._drop(p, "lost-control")
+                self._narrow(p, sample)
+                if self.active.get(p.name) is not p:
                     continue
                 level = self._condition(p, sample)
                 rising, p.level = level and not p.level, level
-                # A selection cannot become valid again by briefly leaving
-                # and re-entering the scene while inference is in flight.
-                if q := p.inquiry:
-                    for letter, (n, command, _) in q.commands.items():
-                        if not level or n in p.dropped or not self.adapter.valid(command, sample):
-                            q.invalid.add(letter)
-                if p.key:
-                    job = self.rt.by_id[p.key]
-                    if reason := job.clearance():
-                        self.rt.cancel({p.key}, reason)
                 rule = p.spec["when"]
                 if "event" in rule:
                     # The actor chose raw events, not a debounced notification.
@@ -340,12 +393,23 @@ class Delegation:
                 if not matches or not level or p.busy or not p.remaining or self.active.get(p.name) is not p:
                     continue
                 self._offer(p, sample, matches[0], before)
+            except game_task_rules.AmbiguousScope as exc:
+                self._log(p, "ambiguous", notice=True, reason=str(exc)[:140])
             except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError) as exc:
                 self._drop(p, "scope-error", detail=str(exc)[:140], notice=True)
         # A one-frame expiry cannot be replayed. All permissions take precedence
         # over optional observations of earlier receipts.
         self.checks.observe(self, sample)
         self.cooperation.follow(self, sample)
+
+    def _eligible(self, q, letter, sample):
+        n, command, _ = q.commands[letter]
+        p = q.permit
+        return (letter not in q.invalid and n not in p.dropped and self.adapter.valid(command, sample)
+                and (p.via != "qwen-mission" or (
+                    self._condition(p, sample)
+                    and self.adapter.within_scope(p.bindings[n], command, q.event, sample)
+                )))
 
     def _offer(self, p, sample, event, before=None):
         if "subject" in p.spec["when"]:
@@ -355,12 +419,17 @@ class Delegation:
         for n, b in enumerate(p.bindings):
             if n in p.dropped:
                 continue
-            for command in self.adapter.expand(b, event, sample):
+            scoped = p.via == "qwen-mission"
+            options = (self.adapter.expand_scope(b, event, sample, before) if scoped
+                       else self.adapter.expand(b, event, sample))
+            for command in options:
                 if len(candidates) >= len(LETTERS):
                     self._log(p, "ambiguous", notice=True, reason="too many current options")
                     return
                 if self.board.roles.owner(command) != p.owner:
                     raise ValueError("invalid action owner")
+                if scoped and not self.adapter.within_scope(b, command, event, sample):
+                    raise ValueError("outside task scope")
                 plan = game_dispatch.describe(self.rt.driver, command, sample)
                 if not plan.replaces or plan.pieces:
                     raise ValueError("local option must be a scoped atomic action")
@@ -430,15 +499,11 @@ class Delegation:
             and step.isdecimal() and self.board.owner_of(int(step)) == q.permit.owner
         )
 
-    def _check(self, q, entry, yielding=None):
-        n, command, claims = entry
+    def _check(self, q, letter, yielding=None):
+        claims = q.commands[letter][2]
         if reason := self._stale(q):
             return reason
-        if (
-            n in q.permit.dropped
-            or any(q.commands[k] is entry for k in q.invalid)
-            or not self.adapter.valid(command, self.rt.latest)
-        ):
+        if not self._eligible(q, letter, self.rt.latest):
             return "invalid-scope"
         if any(self.changes.get(k) != q.changes[k] for k in claims):
             return "direct-order"
@@ -473,11 +538,13 @@ class Delegation:
             raise ValueError("unknown or exhausted option")
         entry = q.commands[selected]
         yielding = []
-        if reason := self._check(q, entry, yielding):
+        if reason := self._check(q, selected, yielding):
             self._log(p, "ignored", reason=reason, notice=True, **extra)
             return
         n, request, _ = entry
         source = dict(id=p.name, via=p.via, grantStep=p.step, question=q.serial, option=n + 1, trigger=q.event.get("index"))
+        if p.via == "qwen-mission":
+            source["choice"] = selected
         if p.lesson_source:
             source.update(lessonSource=p.lesson_source, trialOf=p.spec["trialOf"], role=p.owner,
                           probe={k:deepcopy(p.spec[k]) for k in ("expect","checkMs")})
@@ -496,7 +563,7 @@ class Delegation:
             command,
             q.sample,
             observed_cursor=q.cursor,
-            clearance=lambda: self._check(q, entry),
+            clearance=lambda: self._check(q, selected),
             deadline=q.deadline,
         )
         p.key = key
@@ -566,6 +633,8 @@ class Delegation:
                 options={k: deepcopy(cmd["params"]) for k, (_, cmd, _) in q.commands.items()},
             )
             packet["observation"] = self.adapter.project(q.sample, packet)
+            if p.via == "qwen-mission":
+                packet["scope"] = deepcopy(p.spec["scope"])
             if q.before and hasattr(self.adapter, "change"):
                 delta = self.adapter.change(q.before, q.sample, packet)
                 if delta:

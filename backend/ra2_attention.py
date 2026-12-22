@@ -465,6 +465,7 @@ class Priorities:
             d, i, kind, relation = nearby[0]
             facts["near"] = f"相距 {d} 格见 {kind} #{i}，关系 {relation}"
         verbs = {"continue": "保持原令"}
+        previous_cell = None
         expect = {"progress": "原任务继续推进", "unknown": "效果待核实"}
         if not item["mine"] or not item["onScreen"]:
             verbs["inspect"] = "查看该位置，核实对象状况"
@@ -479,6 +480,7 @@ class Priorities:
                 previous = self.last_position.get(uid)
                 if previous and 0 <= sample.at - previous[1] < 5 and "move" in self.actions:
                     cell = previous[0]
+                    previous_cell = dict(cell)
                     pos = f"({cell['x']},{cell['y']})"
                     facts["path"] = "刚经过 " + pos + "，当前通行未核实"
                     verbs["move"] = "向上一位置 " + pos + " 移动"
@@ -490,7 +492,36 @@ class Priorities:
         targets = {k[7:]: {field: seen[k[7:]].get(field) for field in ("owner", "kind", "type", "relation")}
                    for k in verbs if k.startswith("attack_")}
         return {"for": key, "scene": summary, "suggest": verbs, "because": facts, "expect": expect,
-                "targetIdentity": targets}
+                "targetIdentity": targets, "previousCell": previous_cell}
+
+    def simulate(self, packet, proposal, sample):
+        """Read-only intent from the offered structured keys, not the model's prose."""
+        brief = packet["brief"]
+        entry = packet["candidates"][brief["for"]]
+        verb = proposal["action"]
+        if verb not in brief["suggest"]:
+            return {"state": "unverified"}
+        intent = {"subject": entry["id"], "action": verb}
+        if verb.startswith("attack_"):
+            intent.update(action="attack", target=verb[7:])
+            if brief.get("targetIdentity", {}).get(verb[7:], {}).get("relation") != "enemy":
+                return {"state": "unverified"}
+        if verb == "move":
+            if not brief.get("previousCell"):
+                return {"state": "unverified"}
+            intent["cell"] = dict(brief["previousCell"])
+        if (not self.valid(entry, sample) or not self.references_valid(brief, sample)
+                or not self.proposal_valid(entry, sample, proposal)):
+            return dict(state="changed", intent=intent)
+        if verb in {"continue", "inspect"}:
+            return dict(state="keep" if verb == "continue" else verb, intent=intent)
+        unit = entities(sample.world, "owned").get(entry["id"]) or {}
+        visible = entities(sample.world, "entities").get(entry["id"]) or {}
+        if (entry["mine"] and unit.get("health", 0) > 0 and unit.get("kind") != "building"
+                and unit.get("owner") == sample.world.get("player") and visible.get("kind") == unit["kind"]
+                and intent["action"] in self.actions):
+            return dict(state="candidate", intent=intent)
+        return dict(state="unverified", intent=intent)
 
     @staticmethod
     def references_valid(brief, sample):

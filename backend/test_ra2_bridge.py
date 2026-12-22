@@ -68,6 +68,29 @@ class LocalGame(BaseHTTPRequestHandler):
     os.environ.get("RA2_CONTROL_SKILL"), "Set RA2_CONTROL_SKILL for the external TS client"
 )
 class BridgeTests(unittest.TestCase):
+    def test_scoped_order_review_includes_the_last_native_observation(self):
+        with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), LocalGame) as srv:
+            srv.tick, srv.sent, srv.mode = 0, [], "normal"
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            w = Writer(Path(folder), Path(os.environ["RA2_CONTROL_SKILL"]), "scope-only", srv.server_port)
+            try:
+                p = {"action": "stop", "units": ["1"]}
+                checks = []
+                def deny_last(view):
+                    checks.append(view["frame"])
+                    return len(checks) < 2
+                self.assertEqual(w.call(SESSION, "order-group", p, review=deny_last)["status"], "not-sent")
+                self.assertEqual(checks, [3, 6])
+                self.assertEqual(srv.sent, [])
+                self.assertEqual(w.call(SESSION, "order-group", p, review=lambda v:True)["status"], "submitted")
+                self.assertEqual(len(srv.sent), 1)
+                self.assertEqual(srv.sent[0]["observedFrame"], 12)
+            finally:
+                w.close()
+                srv.shutdown()
+                thread.join(2)
+
     def test_receipts_survive_driver_handoff(self):
         with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), LocalGame) as srv:
             srv.tick = 0

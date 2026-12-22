@@ -6,6 +6,8 @@ from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 
+import game_shadow
+
 from game_conditions import event_matches
 from game_session_log import read_stream
 from game_task_rules import probe_of
@@ -71,7 +73,28 @@ def _aware(job, event, uid, steers, trigger, sent, offers):
     return None
 
 
-def collect(root, session, *, incidents, subjects, left, quiet=10.0, window=15.0):
+def _accepted(job, rec, sent):
+    """Credit the actual sub-order only, never every subject of a partial receipt."""
+    receipt, req = rec["receipt"], job["request"]
+    successes = [v for v in receipt.get("settled", ()) if v.get("state") in ("submitted", "confirmed")
+                 and v.get("id") in sent]
+    if req["method"] == "batch":
+        for v in successes:
+            native = sent[v["id"]]
+            part = dict(req, method="act", params=native["params"])
+            yield (native["at"], dict(job,request=part),
+                   dict(rec,receipt=dict(status=v["state"], commandId=v["id"])))
+        return
+    if receipt["status"] not in ("submitted", "confirmed"):
+        return
+    cid = receipt.get("commandId")
+    if not cid and len(successes) == 1:
+        cid = successes[0]["id"]
+        rec = dict(rec,receipt=dict(receipt,commandId=cid))
+    yield sent[cid]["at"] if cid in sent else rec["at"], job, rec
+
+
+def collect(root, session, *, incidents, subjects, left, quiet=10.0, window=15.0, recipient=None, eligible=None):
     """Group repeats for analysis only. No clock or grouping here drives a live decision."""
 
     def stream(name):
@@ -81,7 +104,7 @@ def collect(root, session, *, incidents, subjects, left, quiet=10.0, window=15.0
     dispatch = stream("dispatch")
     closed = {r["key"]: r for r in dispatch if r["status"] == "closed"}
     sent = {
-        r["params"]["commandId"]: r["at"]
+        r["params"]["commandId"]: r
         for r in stream("native")
         if r.get("phase") == "send"
         and r.get("params", {}).get("commandId")
@@ -94,7 +117,9 @@ def collect(root, session, *, incidents, subjects, left, quiet=10.0, window=15.0
         if r.get("status") == "offered" and r.get("session", session) == session
     }
     checks = {r["key"]: r["result"] for r in stream("game-checks") if r["session"] == session}
-    for s in stream("steering"):
+    steering = stream("steering")
+    exposures = game_shadow.exposures(stream("inputs"), steering, recipient) if recipient else {}
+    for s in steering:
         if s["status"] == "accepted":
             steers[str(s["step"])].append(s)
     for a in stream("local-advice"):
@@ -103,14 +128,10 @@ def collect(root, session, *, incidents, subjects, left, quiet=10.0, window=15.0
     for r in dispatch:
         if r["status"] != "queued" or r["key"] not in closed:
             continue
-        rec = closed[r["key"]]
-        receipt = rec["receipt"]
-        if receipt["status"] not in ("submitted", "confirmed"):
-            continue
-        at = sent.get(receipt.get("commandId"), rec["at"])
-        for uid in subjects(r["request"]):
-            decisions[str(uid)].append((at, r, rec))
-    previous, cases, boundaries = {}, [], []
+        for at, job, rec in _accepted(r,closed[r["key"]],sent):
+            for uid in subjects(job["request"]):
+                decisions[str(uid)].append((at, job, rec))
+    previous, cases, boundaries, groups = {}, [], [], {}
     for ordinal, e in enumerate(events, 1):
         if ordinal > 1 and (e["kind"] == "start" or e["index"] <= events[ordinal - 2]["index"]):
             boundaries.append(e["at"])
@@ -118,38 +139,42 @@ def collect(root, session, *, incidents, subjects, left, quiet=10.0, window=15.0
         if e["kind"] == left:
             for uid in map(str, e.get("ids", ())):
                 exits[uid].append(e["at"])
+                for kind in incidents:
+                    previous.pop((kind,uid), None)
         if e["kind"] not in incidents:
             continue
         for i, uid in enumerate(map(str, e.get("ids", ()))):
+            if eligible is not None and not eligible(e, uid):
+                continue
             key = (e["kind"], uid)
             if e["at"] - previous.get(key, -float("inf")) >= quiet:
                 started[uid].append(e["at"])
-                cases.append((e, uid, f"E{ordinal}.{i + 1}"))
+                groups[key] = []
+                cases.append((e, uid, f"E{ordinal}.{i + 1}", groups[key]))
+            groups[key].append(e)
             previous[key] = e["at"]
     out = []
-    for e, uid, ref in cases:
+    for e, uid, ref, group in cases:
         t = e["at"]
         stop = min([t + window, *(v for v in started[uid] if v > t), *(v for v in boundaries if v > t)])
         case = {"case": ref, "event": e["index"], "kind": e["kind"], "frame": e["tick"], "subject": uid}
-        if departure := next((x for x in exits[uid] if t <= x < stop), None):
+        if (departure := next((x for x in exits[uid] if t <= x < stop), None)) is not None:
             case["leftMs"] = round((departure - t) * 1000)
-        for a in advice[uid]:
-            if t <= a["at"] < stop and a["frame"] >= e["tick"]:
-                case["qwen"] = dict(
-                    id=a["id"], ms=round((a["at"] - t) * 1000), opinion=a.get("proposal", a["suggestion"])
-                )
-                break
+        game_shadow.associate(case,advice[uid],e,departure,exposures,stop)
         for at, job, rec in sorted(decisions[uid], key=lambda v: v[0]):
             if not t <= at < stop:
                 continue
             k = job["key"]
-            basis = _aware(job, e, uid, steers, triggers.get(k, {}), at, offers)
-            if basis:
+            evidence = next(((evt,why) for evt in group if evt["at"] <= at and
+                             (why:=_aware(job, evt, uid, steers, triggers.get(k, {}), at, offers))), None)
+            if evidence:
+                source, basis = evidence
                 req = job["request"]
                 case["order"] = {
                     "key": k,
                     "ms": round((at - t) * 1000),
                     "basis": basis,
+                    "sourceEvent": source["index"],
                     "timeKind": "send" if rec["receipt"].get("commandId") in sent else "receipt",
                     "via": (req.get("delegated") or {}).get("via", "react" if req.get("react") else "actor"),
                     "action": req.get("params", {}).get("action", req["method"]),
@@ -158,22 +183,21 @@ def collect(root, session, *, incidents, subjects, left, quiet=10.0, window=15.0
                 }
                 break
         out.append(case)
-    return {"session": session, "quietSec": quiet, "windowSec": window, "cases": out}
+    return {"session": session, "quietSec": quiet, "windowSec": window, "cases": out,
+            "windows": game_shadow.windows(out)}
 
 
 def examples(data, limit=8):
     """Keep both successes and missed windows; group near-simultaneous incidents for space."""
     rows = data["cases"]
 
-    def missed(c):
-        return "leftMs" in c and c["leftMs"] <= c.get("order", {}).get("ms", float("inf"))
-
     def local(c):
-        return c.get("order", {}).get("via") in ("direct-task", "qwen-task", "qwen", "react")
+        return c.get("order", {}).get("via") in ("direct-task", "qwen-task", "qwen-mission", "qwen", "react")
 
     selected = []
     for group in (
-        sorted((c for c in rows if missed(c)), key=lambda c: c["leftMs"]),
+        sorted((c for c in rows if game_shadow.missed(c)),
+               key=lambda c: (not game_shadow.earlier(c), c["leftMs"])),
         [c for c in rows if local(c)],
         [c for c in rows if "qwen" in c and not c.get("order")],
         sorted(rows, key=lambda c: -c.get("order", {}).get("ms", -1)),
@@ -192,6 +216,9 @@ PROMPT = (
     "\n以下来自本局事件与同一对象后续回执。ms 从事件算，order 仅表示之后有相关命令，"
     "不保证由它触发或达到目的。same-frame-condition 表示同对象的预设条件在这一帧满足。"
     "leftMs 是离开在册，不能据此判死。事件中的 qwen 字段只是生成的建议，可能来不及看到。"
+    "qwen 为首次建议，firstCandidate 为首个初核候选，firstInput 的 inputMs 为首次进入操作者输入的时间。"
+    "beforeExitMs 正数表示建议比离队早多少毫秒，负数表示已晚。"
+    "shadow 是副官当时只读试想的动作，candidate 仅通过可见性等初核，既未授权执行也没验证后果。"
     "没有列出命令只表示所查窗口内缺少对应证据。可自行评估哪些值得提前安排。想留下的新想法可另填"
     " lessons:[{case:这里的编号,when:适用情况,claim:你的想法,expect:下次看什么来检验}]。"
     "要让下次能实测，可附 probe:{expect:通用公开事实比较式,checkMs:观察窗口}，仅用单层字段或条件计数，排除局内编号。"
@@ -234,7 +261,7 @@ def trials(database, game, book, session, root):
                 or grant.get("role") != r["role"]
                 or not r.get("id")
                 or grant.get("id") != r["id"]
-                or r.get("via") not in ("qwen-task", "direct-task")
+                or r.get("via") not in ("qwen-task", "direct-task", "qwen-mission")
                 or grant.get("via") != r["via"]
                 or grant.get("lessonSource") != r["lessonSource"]
                 or grant.get("trialOf") != name
@@ -338,6 +365,7 @@ def reflect(controller, last, native, observations, tested, parse, compact, *, c
             "armed 是登记，selected 是选中，submitted 是提交，observed 仅表明曾观察到指定预期。"
             "recent 是部分明细。没有受托提交就无法验证执行效果，不从建议、回执或整局胜负推断成败。"
             "结合自身判断，可用 teamwork 字段留一句下次分工时值得回看的原话，也可不留。"
+            + (game_shadow.LABELS if "windows" in collaboration else "")
             + compact(collaboration)
         )
     if tested:

@@ -1,6 +1,7 @@
 """A Red Alert capability adapter. No objective, enemy inference, or tactical defaults."""
 
 from copy import deepcopy
+import ra2_mission
 from game_control import Subject
 from ra2_attention import entities
 from ra2_travel import cell
@@ -33,6 +34,10 @@ def present(packet):
     if not targets.issubset(view["visible"]):
         raise ValueError("missing target")
     facts = dict(触发=event["kind"], 我方=mine, 周围=visible)
+    if "scope" in packet:
+        facts["本次范围"] = {k: v for k, v in packet["scope"].items() if k != "units"}
+        if "radius" in packet["scope"]:
+            facts["格距"] = "约束点选，不代表可达或安全"
     if packet.get("change"):
         facts["变化"] = packet["change"]
     if packet.get("expect"):
@@ -98,6 +103,35 @@ def preflight(request, view):
 
 
 class Field:
+    scope_help = ra2_mission.HELP
+
+    def bind_scope(self, scope, rule, origin, current):
+        bindings = []
+        for data in ra2_mission.groups(scope, rule, self.actions):
+            bound = identities(origin.world, data, require_visible=False)
+            if bound != identities(current.world, data, require_visible=False):
+                raise ValueError("members changed during deliberation")
+            bindings.append((data, bound))
+        return bindings
+
+    @staticmethod
+    def expand_scope(binding, event, sample, before):
+        scope, bound = binding
+        try:
+            if identities(sample.world, scope, require_visible=True) != bound:
+                return
+        except (KeyError, TypeError, ValueError):
+            return
+        for params in ra2_mission.proposals(scope, event, sample, before, 16):
+            ident = identities(sample.world, params, require_visible=True)
+            yield dict(method="order-group", params=params, boundMembers=ident)
+
+    @staticmethod
+    def within_scope(binding, command, event, sample):
+        scope, bound = binding
+        return (all(command["boundMembers"].get(i) == m for i, m in bound.items())
+                and ra2_mission.contains(scope, command, event, sample.world))
+
     events = frozenset(
         {"damage", "contact", "roster-left", "left-view", "joined", "production-ready", "support-change"}
     )

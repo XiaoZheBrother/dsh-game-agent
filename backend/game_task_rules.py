@@ -6,17 +6,27 @@ from time import time
 
 import game_conditions
 
-MENU = (
-    "\n任务可选 tasks:[{id,intent,when,durationMs,uses,do 或 options,until?,interruptRoute?,expect?,checkMs?,trialOf?}]。"
-    "可与 steps 同交。针对当前任务自己决定是否提前安排应变、谁负责、何时调整。"
-    "do 为你确定的单个动作参数，命中直接执行；options 数组只授权 Qwen 在这些动作中判断，亦可不动或交还。"
-    "命令变更后任务仍在，按新事件或条件上升沿触发。until 为提前结束条件。同名替换，revoke 收回。"
-)
+class AmbiguousScope(ValueError):
+    """This one event exceeds the supported simultaneous decision size."""
+
+
+def menu(scope_help=None):
+    modes = "scope 或 do 或 options" if scope_help else "do 或 options"
+    return (
+        "\n任务可选 tasks:[{id,intent,when,durationMs,uses," + modes
+        + ",until?,interruptRoute?,expect?,checkMs?,trialOf?}]。"
+        "可与 steps 同交。针对当前任务自己决定是否提前安排应变、谁负责、何时调整。"
+        "do 为你确定的单个动作参数，命中直接执行；options 数组只授权 Qwen 在这些动作中判断，亦可不动或交还。"
+        "命令变更后任务仍在，按新事件或条件上升沿触发。until 为提前结束条件。同名替换，revoke 收回。"
+        + ("\nscope 按任务委托。你给出 intent、when、durationMs、uses 和权限范围，"
+           "Qwen 到时独立判断具体动作与参数，也可维持原令或交还。无需预填动作坐标。"
+           + scope_help if scope_help else "")
+    )
 
 GUIDE = (
     "\n单次 react 可能被后续新指令覆盖。tasks 独立于一条路线，在指定期限和次数内跨步骤有效。"
     "intent 是任务目的，when、do 和 options 的动作参数语法沿用下方授权工具。"
-    "do 和 options 只能选一个。可选 until 用事件或事实，先满足则终止，"
+    "执行方式互斥。可选 until 用事件或事实，先满足则终止，"
     "也可填 expect（公开事实比较式）和 checkMs（提交后观测多少毫秒），核对效果。"
     "主动试验已召回的假设时，可写 trialOf（response-note- 编号），expect、checkMs 必须与记录的 probe 一致。"
     "观察不代表操作。只写 plan、wait 或收到建议都不会授权。没有需要可省略。"
@@ -75,8 +85,8 @@ def validate_end(rule, driver, events):
 def task(raw, driver, events):
     if not isinstance(raw, dict) or not isinstance(raw.get("intent"), str) or not raw["intent"].strip():
         raise ValueError("task needs its own intent")
-    if ("do" in raw) == ("options" in raw):
-        raise ValueError("choose either do or options for a task")
+    if len(raw.keys() & {"do", "options", "scope"}) != 1:
+        raise ValueError("choose one execution mode for a task")
     if "until" in raw:
         validate_end(raw["until"], driver, events)
     if raw.keys() & {"expect", "checkMs"}:
@@ -113,7 +123,7 @@ class Checks:
 
     def arm(self, owner, p, job, source):
         if job.receipt.get("status") not in ("submitted", "confirmed"):
-            if not owner.rt.end.is_set() and p.via in ("direct-task", "qwen-task"):
+            if not owner.rt.end.is_set() and p.via in ("direct-task", "qwen-task", "qwen-mission"):
                 owner.rt.emit(
                     "local-return",
                     to=p.owner,

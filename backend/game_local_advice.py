@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from game_attention import Edges
 from game_local_ballot import attention, authorization
 import game_proposal
+import game_shadow
 
 OPTIONS = {
     "1": "当前意图可能仍适用",
@@ -164,6 +165,7 @@ class Advisory:
         self.serial = 0
         self.workers = []
         self.on_opinion = None
+        self.last_observation = None
 
     def connect(self, read, intentions, ended):
         self.read, self.intentions, self.ended = read, intentions, ended
@@ -196,6 +198,7 @@ class Advisory:
 
     def invalidate(self, sample):
         with self.cv:
+            self.last_observation = sample
             def invalid(job):
                 if sample.clock - job.clock > self.ttl or job.session != sample.session:
                     return True
@@ -305,12 +308,15 @@ class Advisory:
                 row.update(status="failed", error=type(exc).__name__)
             finally:
                 with self.cv:
+                    view = self.last_observation
                     self.considering = None
                     if self.versions.get(job.topic) == job.serial:
                         self.versions.pop(job.topic)
             finished = time.monotonic()
             timing = dict(row, at=time.time(), elapsedMs=round(1000 * (finished - start), 2),
                           fromSampleMs=round(1000 * (finished - job.clock), 2))
+            if timing["status"] == "suggestion" and timing.get("proposal"):
+                timing["shadow"] = game_shadow.simulation(timing, view, self.adapter)
             self.log("local-advice", timing)
             if self.on_opinion:
                 self.on_opinion(timing)
