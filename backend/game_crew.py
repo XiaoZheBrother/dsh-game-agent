@@ -367,12 +367,9 @@ class MemberLoop(Loop):
             if self.role.name == self.board.roles.primary and self.rt.strategy_watch:
                 packet["observedThrough"] = self.observed_cursor
             if self.role.controls and self.board.sidecar:
-                detail = self.board.sidecar.current(sample)
+                detail = self._attention(sample)
                 if detail:
                     packet["localAttention"] = detail
-                    self.shown_advice.update(
-                        x["id"] for x in (detail.get("opinionOnly"), *detail.get("otherOpinions", ())) if x
-                    )
             if self.role.controls and hasattr(self.tools, "continuations"):
                 self.tools.continuations(self, sample, packet)
         if not self.voice or not hasattr(self.voice, "context"):
@@ -408,6 +405,33 @@ class MemberLoop(Loop):
         packet.update(progress=progress, outcomes=outcomes, outstanding=outstanding, waitingForObservation=waiting)
         return self.prepare_packet(packet, sample)
 
+    def _attention(self, sample, *, standalone=False):
+        """Keep live facts independent of suggestions; attach each opinion once per turn."""
+        detail = dict(self.board.sidecar.current(sample) or {})
+        candidates = (detail.pop("opinionOnly", None), *detail.pop("otherOpinions", ()))
+        if standalone:
+            detail = {}
+        fresh = []
+        for idea in candidates:
+            if not idea or idea["id"] in self.shown_advice:
+                continue
+            # A nonurgent vote for no change can accompany the next observation.
+            # Do not interrupt an in-flight answer solely to repeat its order.
+            if standalone and not idea.get("urgent") and (
+                idea.get("action") == "continue"
+                or idea.get("signal") not in getattr(self.tools, "fast_signals", ())
+            ):
+                continue
+            fresh.append(idea)
+            self.shown_advice.add(idea["id"])
+            if len(fresh) == 4:
+                break
+        if fresh:
+            detail["opinionOnly"] = fresh[0]
+            if len(fresh) > 1:
+                detail["otherOpinions"] = fresh[1:]
+        return detail
+
     def new_advice(self, origin):
         """Supplement a busy owner without scheduling a new turn or granting write authority."""
         if not self.board.sidecar or self.role.name != self.board.roles.primary:
@@ -416,16 +440,12 @@ class MemberLoop(Loop):
         if (not sample or self.rt.end.is_set() or sample.session != origin.session
                 or sample.world.get("terminal")):
             return None
-        detail = self.board.sidecar.current(sample)
-        fresh = [x for x in (detail.get("opinionOnly"), *detail.get("otherOpinions", ()))
-                 if x and (x.get("urgent") or x.get("signal") in getattr(self.tools, "fast_signals", ()))
-                 and x["id"] not in self.shown_advice]
-        if not fresh:
+        detail = self._attention(sample, standalone=True)
+        if not detail:
             return None
-        self.shown_advice.update(x["id"] for x in fresh)
         return {"step": self.step, "now": {"frame": sample.tick}, "transitions": {},
                 "updatedAt": sample.at, "adviceOnly": True,
-                "localAttention": {"opinionOnly": fresh[0], "otherOpinions": fresh[1:]}}
+                "localAttention": detail}
 
     def interrupts(self, wait):
         if wait.get("stopOn"):

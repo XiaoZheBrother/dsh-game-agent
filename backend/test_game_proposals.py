@@ -93,6 +93,52 @@ def test_inflight_opinion_once_for_owner_without_extra_turn(lab):
     t.crew.board.sidecar = None
 
 
+def test_nonurgent_no_change_waits_for_observation_but_does_not_starve_new_advice(lab):
+    actor = lab.actor
+    sample = lab.rt.latest
+    actor.begin_cycle(sample)
+    keep = dict(signal="contact", urgent=False, id=1, subject="u", action="continue")
+    raw = {"opinionOnly": keep, "rankOnly": ["u"]}
+    lab.crew.board.sidecar = NS(current=lambda _: raw, close=lambda: None)
+    assert actor.new_advice(sample) is None
+    assert not actor.shown_advice
+    # A normal observation still carries the suggestion, but a new event
+    # within the same turn need not resend it with every snapshot.
+    def attached():
+        return actor.prepare_supplement({"now": {"frame": sample.tick}}, sample)["localAttention"]
+
+    assert attached() == raw
+    assert attached() == {"rankOnly": ["u"]}
+    raw["otherOpinions"] = [dict(keep, id=2, urgent=True), dict(keep, id=3, action="inspect")]
+    pushed = actor.new_advice(sample)["localAttention"]
+    assert pushed["opinionOnly"]["id"] == 2
+    assert [x["id"] for x in pushed["otherOpinions"]] == [3]
+    assert actor.new_advice(sample) is None
+    assert attached() == {"rankOnly": ["u"]}
+    actor.begin_cycle(sample)
+    assert attached() == raw
+    assert raw["opinionOnly"] == keep and len(raw["otherOpinions"]) == 2
+    assert not lab.rt.pending and not lab.writes
+
+
+def test_more_than_one_packet_of_simultaneous_urgent_suggestions(lab):
+    clock = time.monotonic()
+    sample = news(2, clock=clock)
+    lab.rt.publish(sample)
+    actor = lab.actor
+    actor.begin_cycle(sample)
+    side = Advisory(None, NS(valid=lambda *_: True, proposal_valid=lambda *_: True), lab.rt.log)
+    lab.crew.board.sidecar = side
+    for n in range(6):
+        job = NS(serial=n, clock=clock, frame=2, session=sample.session, urgent=True, packet={})
+        idea = dict(suggest="保持", urgent=True, signal="hit", action="continue")
+        side.answers[n] = (job, {"id": str(n)}, idea)
+    packets = [actor.new_advice(sample)["localAttention"] for _ in range(2)]
+    ids = [[p["opinionOnly"]["id"], *(x["id"] for x in p["otherOpinions"])] for p in packets]
+    assert ids == [[5, 4, 3, 2], [1, 0]]
+    assert actor.new_advice(sample) is None
+
+
 def test_negative_evidence_can_prompt_a_read_only_second_look(lab):
     t = lab
     t.driver.facts = lambda s: {"frame": s.tick}
@@ -124,9 +170,11 @@ def test_review_validates_source_and_can_never_grant(tmp_path):
             dict(index=2, kind="exit", ids=["b"], at=0.5, tick=2),
         ],
     )
-    req = dict(
-        method="issue", params={"unit": "a", "action": "observe"}, delegated=dict(via="qwen-task", trigger=1)
-    )
+    grant = dict(id="g", via="qwen-task", grantStep=1, question=1)
+    journal("local-control", [dict(grant, status="offered", event=dict(
+        kind="hit", index=1, tick=1, at=0, ids=["a"]
+    ))])
+    req = dict(method="issue", params={"unit": "a", "action": "observe"}, delegated=dict(grant, trigger=1))
     journal(
         "dispatch",
         [
@@ -245,6 +293,70 @@ def test_reflection_stays_with_controller(reply):
     controller.validate_answer = MethodType(MemberLoop.validate_answer, controller)
     with pytest.raises(ValueError):
         game_response_review.reflect(controller, NS(session="match"), {}, [], {}, lambda x: x, str)
+
+
+@pytest.mark.parametrize(
+    "path,tick,ready,triggered,expected",
+    [
+        (["units", "u", "energy"], 42, 42, 5.01, True),
+        (["units", "v", "energy"], 42, 42, 5.01, False),
+        (["units", "v", "u", "energy"], 42, 42, 5.01, False),
+        (["units", "u", "energy"], 41, 41, 5.01, False),
+        (["units", "u", "energy"], 42, 41, 5.01, False),
+        (["units", "u", "energy"], 42, 42, 4.99, False),
+    ],
+)
+def test_same_frame_subject_condition_precedes_a_later_manual_order(tmp_path, path, tick, ready, triggered, expected):
+    def put(name, *lines):
+        (tmp_path / (name + ".jsonl")).write_text("".join(json.dumps(r) + "\n" for r in lines), "utf8")
+
+    put("events", dict(kind="hit", index=5, tick=42, at=5, ids=["u"]))
+    when = {"test": {"path": path, "lt": 40}}
+    req = dict(method="use", params={"unit": "u"})
+    put("triggers", dict(key="1.1", when=when, tick=tick, readyTick=ready, sampleAt=min(5.0, triggered),
+                         at=triggered, event=None))
+    put(
+        "dispatch",
+        dict(status="queued", key="1.1", origin=1, at=1, request=dict(req, react=True, when=when)),
+        dict(status="closed", key="1.1", at=5.45, receipt=dict(status="submitted", commandId="a")),
+        dict(status="queued", key="2.1", origin=52, at=16, request=req),
+        dict(status="closed", key="2.1", at=18, receipt=dict(status="submitted", commandId="b")),
+    )
+    put("native", dict(phase="send", at=5.345, params=dict(commandId="a", sessionId="sid")))
+    report = game_response_review.collect(
+        tmp_path, "sid", incidents={"hit"}, subjects=lambda r: [r["params"]["unit"]], left="exit"
+    )
+    order = report["cases"][0]["order"]
+    assert order["basis"] == ("same-frame-condition" if expected else "observation")
+    assert order["ms"] == (345 if expected else 13000)
+
+
+@pytest.mark.parametrize("scope", [{"subject": "v"}, {"subjects": ["v", "w"]}, {"delegated": True}])
+def test_review_does_not_credit_filtered_out_subject(tmp_path, scope):
+    def put(name, *lines):
+        (tmp_path / (name + ".jsonl")).write_text("".join(json.dumps(r) + "\n" for r in lines), "utf8")
+
+    event = dict(kind="hit", index=12, tick=9, at=5, ids=["u", "v"])
+    put("events", event)
+    request = {"method": "issue", "params": {"units": ["u", "v"]}}
+    if scope.get("delegated"):
+        grant = dict(id="g", via="qwen-task", grantStep=3, question=1)
+        request.update(delegated=dict(grant, trigger=12))
+        put("local-control", dict(grant, status="offered", event=dict(event, ids=["v"])))
+    else:
+        request.update(react=True, when=dict(scope, event="hit"))
+        put("triggers", dict(key="4.1", tick=9, when=request["when"], event=12))
+    put(
+        "dispatch",
+        dict(status="queued", key="4.1", at=5.2 if scope.get("delegated") else 1,
+             origin=9 if scope.get("delegated") else 1, request=request),
+        dict(status="closed", key="4.1", at=5.3, receipt=dict(status="submitted")),
+    )
+    a, b = game_response_review.collect(
+        tmp_path, "sid", incidents={"hit"}, subjects=lambda r: r["params"]["units"], left="exit"
+    )["cases"]
+    assert "order" not in a
+    assert b["order"]["basis"] == "trigger"
 
 
 def test_journal_order_disambiguates_resumed_event_ids(tmp_path):

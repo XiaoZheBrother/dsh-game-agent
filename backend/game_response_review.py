@@ -6,6 +6,7 @@ from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 
+from game_conditions import event_matches
 from game_session_log import read_stream
 from game_task_rules import probe_of
 
@@ -15,17 +16,48 @@ def _changes(rec):
     return set(map(str, [*latest.get("ids", ()), *rec.get("otherIds", ())]))
 
 
-def _aware(job, event, uid, steers, trigger, sent):
+def _question(row):
+    return tuple(row.get(k) for k in ("grantStep", "id", "via", "question"))
+
+
+def _aware(job, event, uid, steers, trigger, sent, offers):
+    condition = trigger.get("when") or {}
+    if trigger.get("event") == event["index"]:
+        if (
+            job["at"] <= event["at"]
+            and event["tick"] <= trigger.get("tick", -1)
+            and condition.get("event") == event["kind"]
+            and event_matches(dict(event, ids=[uid]), condition)
+        ):
+            return "trigger"
+        return None
+    grant = job["request"].get("delegated") or {}
+    if grant.get("trigger") is not None:
+        # An event may involve several objects while this grant matched only
+        # one. The offered event already carries the filtered object list.
+        hit = offers.get(_question(grant)) or {}
+        if (
+            grant["trigger"] == event["index"] == hit.get("index")
+            and job["origin"] == event["tick"] == hit.get("tick")
+            and event["kind"] == hit.get("kind")
+            and event["at"] == hit.get("at")
+            and uid in map(str, hit.get("ids", ()))
+        ):
+            return "trigger"
+        return None
+    # A predicate can first become true on the incident frame without an event id.
+    # Only link a registered condition on this very object. A delayed queue flush
+    # or a predicate on another object is not evidence of a new response.
+    path = (condition.get("test") or {}).get("path") or ()
     if (
-        trigger.get("event") == event["index"]
-        and event["tick"] <= trigger.get("tick", -1)
-        and job["at"] <= event["at"]
-        and trigger.get("when", {}).get("event") == event["kind"]
-    ) or (
-        (job["request"].get("delegated") or {}).get("trigger") == event["index"]
-        and job["origin"] == event["tick"]
+        job["request"].get("react")
+        and job["request"].get("when") == condition
+        and trigger.get("event") is None
+        and trigger.get("tick") == trigger.get("readyTick") == event["tick"]
+        and job["at"] <= trigger.get("sampleAt", -1) <= event["at"] <= trigger.get("at", -1) <= sent
+        and len(path) == 3 and str(path[1]) == uid
     ):
-        return "trigger"
+        return "same-frame-condition"
     if job["origin"] >= event["tick"] and job["at"] >= event["at"]:
         return "observation"
     for steer in steers.get(job["key"].partition(".")[0], ()):
@@ -57,6 +89,10 @@ def collect(root, session, *, incidents, subjects, left, quiet=10.0, window=15.0
     }
     decisions, steers, advice, exits, started = (defaultdict(list) for _ in range(5))
     triggers = {r["key"]: r for r in stream("triggers")}
+    offers = {
+        _question(r): r.get("event") for r in stream("local-control")
+        if r.get("status") == "offered" and r.get("session", session) == session
+    }
     checks = {r["key"]: r["result"] for r in stream("game-checks") if r["session"] == session}
     for s in stream("steering"):
         if s["status"] == "accepted":
@@ -107,7 +143,7 @@ def collect(root, session, *, incidents, subjects, left, quiet=10.0, window=15.0
             if not t <= at < stop:
                 continue
             k = job["key"]
-            basis = _aware(job, e, uid, steers, triggers.get(k, {}), at)
+            basis = _aware(job, e, uid, steers, triggers.get(k, {}), at, offers)
             if basis:
                 req = job["request"]
                 case["order"] = {
@@ -154,7 +190,8 @@ def examples(data, limit=8):
 
 PROMPT = (
     "\n以下来自本局事件与同一对象后续回执。ms 从事件算，order 仅表示之后有相关命令，"
-    "不保证由它触发或达到目的。leftMs 是离开在册，不能据此判死。qwen 是只读建议，可能来不及看到。"
+    "不保证由它触发或达到目的。same-frame-condition 表示同对象的预设条件在这一帧满足。"
+    "leftMs 是离开在册，不能据此判死。qwen 是只读建议，可能来不及看到。"
     "没有列出命令只表示所查窗口内缺少对应证据。可自行评估哪些值得提前安排、本地顾问是否可靠、"
     "授权是否要变，结论可以是维持、不授权或没有结论。想留下的新想法可另填"
     " lessons:[{case:这里的编号,when:适用情况,claim:你的想法,expect:下次看什么来检验}]。"

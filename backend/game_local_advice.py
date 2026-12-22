@@ -349,5 +349,7 @@ class Advisory:
         if live:
             result["opinionOnly"] = live[0]
             if len(live) > 1:
-                result["otherOpinions"] = live[1:4]
+                # The consumer bounds its payload *after* checking which
+                # live opinions were already delivered to this role.
+                result["otherOpinions"] = live[1:]
         return {k: v for k, v in result.items() if v}
