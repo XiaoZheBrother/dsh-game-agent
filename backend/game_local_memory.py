@@ -106,6 +106,7 @@ def remember(database, game, mode, event_id, row):
             "event": event_id,
             "mode": mode,
             "native": row["native"],
+            **({"campaignScope":row["campaignScope"]} if row.get("campaignScope") else {}),
         },
     }
     applied = GameExperience(db).record(game, key, source, "candidate", note, only_new=True)
@@ -162,7 +163,7 @@ def _tested(card, parent, parent_state, prior):
     )
 
 
-def _shared(path, game, seen, viewers, session=None):
+def _shared(path, game, seen, viewers, session=None, campaign_scope=None, campaign_sessions=()):
     """Filter latest version first. A retired, revised or invalid row shadows all ancestors."""
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.35)) as db:
         # A retired note older than the working set still shadows the legacy event.
@@ -204,6 +205,10 @@ def _shared(path, game, seen, viewers, session=None):
         origin = c.get("origin") or {}
         if not isinstance(origin, dict) or origin.get("type") == "viewer-comment":
             continue
+        if origin.get("campaignScope") and (
+            origin["campaignScope"] != campaign_scope or origin.get("session") not in campaign_sessions
+        ):
+            continue
         if key.startswith("response-note-") or origin.get("type") == "response-review":
             match = origin.get("session")
             case = origin.get("case")
@@ -230,7 +235,7 @@ def _shared(path, game, seen, viewers, session=None):
             yield _card(key, source, "本人旧局复盘，未验证", c.get("claim"))
 
 
-def _previous(store, game, session, seen, before):
+def _previous(store, game, session, seen, before, campaign_scope=None, campaign_sessions=()):
     # The adapter supplies a game-specific ledger. Never scan arbitrary agent or chat memories.
     with store.connect() as db:
         rows = db.execute(
@@ -244,6 +249,10 @@ def _previous(store, game, session, seen, before):
         except (ValueError, TypeError):
             continue
         if not isinstance(r, dict) or not _native(r) or r["session"] == session:
+            continue
+        if r.get("campaignScope") and (
+            r["campaignScope"] != campaign_scope or r["session"] not in campaign_sessions
+        ):
             continue
         key = _review_id(game, r["session"])
         if key not in seen:
@@ -280,7 +289,8 @@ class LocalBook:
         self.warnings = list(warnings)
 
     @classmethod
-    def capture(cls, game, session, *, database=None, viewers=(), store=None, before=None):
+    def capture(cls, game, session, *, database=None, viewers=(), store=None, before=None,
+                campaign_scope=None, campaign_sessions=()):
         """A replay cutoff excludes undated book versions, not just future match rows."""
         cards, warnings, seen = [], [], {_review_id(game, session)}
 
@@ -291,12 +301,14 @@ class LocalBook:
                 warnings.append(name + ":" + type(exc).__name__)
 
         if before is None and database and Path(database).is_file():
-            collect("book", _shared(Path(database), game, seen, {x["id"]: x for x in viewers}, session))
+            collect("book", _shared(Path(database), game, seen, {x["id"]: x for x in viewers},
+                                    session, campaign_scope, campaign_sessions))
         if store:
             if before is None:
                 collect("lessons", _supported(store))
             if not any(w.startswith("book:") for w in warnings):
-                collect("events", _previous(store, game, session, seen, float("inf") if before is None else before))
+                collect("events", _previous(store, game, session, seen, float("inf") if before is None else before,
+                                           campaign_scope, campaign_sessions))
         return cls(cards, warnings)
 
     def summary(self):

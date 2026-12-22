@@ -570,6 +570,8 @@ class Ra2:
         if sample.world.get("terminal"):
             return [{"kind": "result", "outcome": sample.world["terminal"]["outcome"]}]
         v = sample.world
+        if old is None:
+            self.opening_sample = sample
         self.timeline.add(sample.session, sample.tick, v["owned"], v["entities"])
         # The immutable observation can be compressed after releasing the control lock.
         if hasattr(self.log, "later"):

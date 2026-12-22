@@ -236,6 +236,12 @@ class Advisor:
             }
             start = time.monotonic()
             try:
+                if campaign := getattr(self,"campaign_memory",None):
+                    state = dict(state)
+                    state.pop("previousAttempts", None)
+                    campaign.attach("strategy", sample, state)
+                    if "previousAttempts" in state:
+                        job["previousAttempts"] = state["previousAttempts"]
                 payload = {"kind": kind, "question": question, "observation": state}
                 if signal:
                     payload["reviewFor"] = job["reviewFor"] = signal

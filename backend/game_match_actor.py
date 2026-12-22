@@ -173,6 +173,8 @@ class MatchActor(TerraTask):
                     {"kind": v["kind"], "index": v["index"]} for v in update.get("progressEvents", ())
                 ],
             }
+            if update.get("previousAttempts"):
+                self._steer_info["previousAttempts"] = update["previousAttempts"]
             detail = update.get("localAttention", {})
             if detail.get("opinionOnly"):
                 self._steer_info["localOpinions"] = [x["id"] for x in

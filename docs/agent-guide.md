@@ -97,6 +97,18 @@ python backend/ra2_campaign.py --skill "D:/my-ra2/.agents/skills/ra2-battle-cont
 
 遭遇战用同一命令，把入口换成 `backend/ra2_skirmish.py` 并去掉 `--brief`。控制台、战役和遭遇战共用实时控制器。每局独用一个输出目录，恢复时保持原频道、对局标识和模式。传入 `--experience` 可与控制台共用经验库。
 
+**同关重打。** 战役复用同一个 `--experience` 文件和 `--viewer-home` 目录，使用游戏显示的原始简报。控制器按游戏、简报、玩家席位和开局可见地标匹配旧局。没有地标时比对初始队伍。用不同的临时经验库、换简报或开局视野改变，都可能无法命中。遭遇战不读取这些路线。
+
+有原生结算且记录完整的战役，结束后会把沿途见过的位置、掉血、操作提交和后来到达的证据加入本地经验库。新一局开局能看见上次结果及胜负对照，经过相同位置、遇到熟悉的建筑或任务提示时可再看到对应片段。操控角色可用 `recall` 查询，参数示例为 `{"topic":"campaign","center":{"x":12,"y":18},"type":"E2"}`。地点和类型都省略时返回摘要。路线只供回忆，当前视野和回执决定现状。启用本地经验的副手只在建议阶段读取这些观察，执行权限仍由主控独立授予。
+
+旧局可先离线核验。把路径改为本机实际位置，确认无误后追加 `--write` 才会写入。旧录制缺战役模式标记时，先确认来源再加 `--legacy-campaign`。保留原始录像、日志与复盘，同一局重复导入不会多记一份。
+
+```powershell
+python backend/ra2_campaign_memory.py --experience "D:/my-games/experience.sqlite3" --viewer-home "D:/my-agent/home" "D:/my-games/match-001"
+```
+
+剪辑复盘时，先看 `同关来源.json` 和 `同关背板.json` 确认旧局范围与本局入库结果，再用 `成败对照.json` 找同一地标、同一句提示和原录像时间。分开核对当时提供的旧记录、角色明确提过的想法、已提交的命令和后来实际看到的结果。仅凭画面相似不能推断她采纳了哪条经验。缺录制时钟时不推算视频秒数。若有 `同关背板异常.json`，先核查原始结算和观测日志。
+
 用 `python backend/game_entry.py` 查看当前控制器摘要。需要固定本机版本时，把结果中的 `engine` 和 `digest` 写到 `<home>/dsh-game-agent/realtime.json`，用 `--viewer-home` 指定同一目录。可选字段有 `ocr`、`experience` 和 `models`。配置模型时同时填写 `front`、`base`、`intel`、`strategy`、`speaker`。运行 `python backend/game_entry.py --home <home>` 可单独核对摘要。升级时核对新包后更新摘要，重启游戏服务。版本不匹配会停止接管。
 
 - 默认沿用配套游戏会话的模型，也可以用 `--model` 指定本局模型。单模型下，游戏、查攻略和复盘复用一个会话。去掉 `--guide` 可关闭网页搜索。

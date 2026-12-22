@@ -9,6 +9,11 @@ from pathlib import Path
 BACKEND = Path(__file__).resolve().parent
 ENGINE = "realtime-v2"
 CORE = (
+    "game_campaign",
+    "game_campaign_evidence",
+    "game_campaign_review",
+    "ra2_campaign_memory",
+    "ra2_campaign_receipts",
     "game_cooperation",
     "game_conditions",
     "game_contingency",

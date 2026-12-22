@@ -419,6 +419,8 @@ class Loop:
             packet["following"] = self.camera.ids
         paths = [picture["path"]] if picture else []
         packet = self.prepare_packet(packet, sample)
+        if campaign := getattr(self.tools, "campaign_memory", None):
+            campaign.attach(packet.get("role","front"),sample,packet)
         if self.advisor:
             # The advisory thread must see a self-contained snapshot even if
             # a sidebar or other fact was omitted from the incremental update.
@@ -494,6 +496,8 @@ class Loop:
             if progress:
                 packet["progressEvents"] = progress
             packet = self.prepare_supplement(packet, latest)
+            if campaign := getattr(self.tools, "campaign_memory", None):
+                campaign.attach(packet.get("role","front"),latest,packet)
             if "observedThrough" in packet:
                 # A supplemental report supersedes the advisor's snapshot.
                 # It cannot advance the controller's own write authority.

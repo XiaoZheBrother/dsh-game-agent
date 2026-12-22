@@ -15,6 +15,7 @@ import game_cooperation
 import game_dispatch
 import game_entry
 import game_response_review
+import ra2_campaign_memory
 import ra2_attention
 import ra2_selection
 from game_narration import DEFAULT_SCENE_MS
@@ -174,6 +175,7 @@ class CampaignTools:
     def __init__(self, game, store, guide, root, mode="campaign", host=None):
         self.game, self.store, self.guide, self.root = game, store, guide, root
         self.viewer_book = None
+        self.campaign_memory = None
         self.local_book = None
         self.cooperation = None
         self.host = host
@@ -261,6 +263,10 @@ class CampaignTools:
 
     def query(self, name, params, sample):
         if name == "recall":
+            if params.get("topic") == "campaign":
+                if not self.campaign_memory:
+                    return {"available": False}
+                return self.campaign_memory.ask(sample, params)
             local = self.store.recall(sample.world)
             query = params.get("query", "")
             more = {}
@@ -429,7 +435,7 @@ def run_owned(args):
         rt, lambda: driver.optics.image(driver.page), root / "决策画面", trace, ocr=args.ocr
     )
     focus = Follow(rt, driver.focus)
-    handle = voice = advisor = planning_actor = None
+    handle = voice = advisor = planning_actor = campaign = None
     extras, crew = {}, None
     try:
         store = host.store if host else GameStore(getattr(args,"experience",None) or root / "战役经验.sqlite3")
@@ -477,6 +483,19 @@ def run_owned(args):
         rt.on_observed = lambda job, after: trace.later(tools.record_observation, job, after)
         book = ViewerLearning("红警2", sample.session, folder=root, home=getattr(args,"viewer_home",None), resume=bool(binding))
         tools.viewer_book = book
+        campaign_intro = ""
+        if mode == "campaign":
+            try:
+                campaign = ra2_campaign_memory.CampaignMemory.start(
+                    store.path, book.home, root, args.brief, getattr(driver,"opening_sample",sample), bool(binding)
+                )
+                campaign_intro = campaign.intro(memory)
+                tools.campaign_memory = campaign
+                trace("campaign-memory", dict(session=sample.session, status="loaded",
+                                              previousAttempts=campaign.old.opening()))
+            except ra2_campaign_memory.INDEX_ERRORS as exc:
+                campaign = None
+                trace("errors", dict(phase="campaign-memory", error=type(exc).__name__))
         shared_book = None
         cooperation = None
         if sidecar_config:
@@ -486,9 +505,14 @@ def run_owned(args):
             if book.home:
                 shared_book = book.home / "feiyu-runtime" / "character.sqlite3"
             snapshot_book = LocalBook.capture(
-                book.game, sample.session, database=shared_book, viewers=book.items.values(), store=store
+                book.game, sample.session, database=shared_book, viewers=book.items.values(), store=store,
+                campaign_scope=campaign.board if campaign else None,
+                campaign_sessions=tuple(campaign.old.pin) if campaign else (),
             )
-            sidecar_config[0].memory = snapshot_book
+            sidecar_config[0].memory = (
+                ra2_campaign_memory.ObservationBook(snapshot_book,campaign)
+                if campaign and campaign.old.items else snapshot_book
+            )
             tools.local_book = snapshot_book
             trace("local-memory", dict(session=sample.session, status="loaded", **snapshot_book.summary()))
         if enable_local:
@@ -524,7 +548,7 @@ def run_owned(args):
             )
             advice_context = (
                 persona + "\n本局任务信息\n" + args.brief + "\n过去的记录\n" + compact(memory)
-                + book.intro()
+                + book.intro() + campaign_intro
             )
             if driver.player_ui:
                 advice_context += ra2_selection.MANUAL
@@ -562,6 +586,7 @@ def run_owned(args):
                 lifetime=args.strategy_ttl,
                 evidence=tools.strategy_evidence,
             )
+            advisor.campaign_memory = campaign
         intro = (
             persona
             + "\n"
@@ -598,7 +623,7 @@ def run_owned(args):
         if not team_mode:
             intro += "\n" + tools.reaction_tools
         tools.manual += "\n" + tools.reaction_tools
-        intro += book.intro()
+        intro += book.intro() + campaign_intro
         atomic(
             root / "本地机制回执.json",
             {
@@ -620,6 +645,8 @@ def run_owned(args):
                 },
                 "controller":game_entry.verify(getattr(args, "expected_digest", None)),
                 "mode":mode,
+                "campaignHistory": len(campaign.old.items) if campaign else None,
+                "campaignBinding": campaign.binding if campaign else None,
                 "channel": args.channel,
                 "observationMs": args.sample_ms,
                 "eventDriven": driven,
@@ -730,6 +757,7 @@ def run_owned(args):
                 reflection = loop._ask(
                     "本局已经结束。原生结算 "
                     + compact(rt.result)
+                    + (campaign.review_context(root) if campaign else "")
                     + "\n以下是本局实际的操作回执摘要 "
                     + compact(
                         [
@@ -748,6 +776,8 @@ def run_owned(args):
                     phase="reflection",
                 )
                 summary = parse_choice(reflection)
+                if campaign:
+                    summary.update(session=sample.session, reviewedAt=time.time())
                 atomic(root / "自主复盘.json", summary)
                 if book.trials and not crew:
                     trace("viewer-reviews", {"session": sample.session, "results": book.finish(summary)})
@@ -756,6 +786,8 @@ def run_owned(args):
                         loop.step += 1
                     loop.speak(summary, rt.latest, closing=True)
                 note = dict(session=sample.session, native=rt.result, thread=loop.actor.thread, reflection=summary)
+                if campaign and campaign.board:
+                    note["campaignScope"] = campaign.board
                 event_id = store.record(mode+"-reflection", note)
                 if shared_book:
                     from game_local_memory import remember
@@ -848,6 +880,11 @@ def run_owned(args):
             if rt.samples:
                 atomic(root / "战场足迹.json", driver.timeline.read())
                 atomic(root / "指标.json", summarize(root))
+        if rt.result and not rt.fault and campaign and campaign.board:
+            try:
+                campaign.finish(root)
+            except ra2_campaign_memory.INDEX_ERRORS as exc:
+                atomic(root / "同关背板异常.json", {"phase":"index", "error":type(exc).__name__})
 
 
 if __name__ == "__main__":
