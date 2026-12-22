@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from time import time
 
 import game_conditions
+import game_cooperation
 import game_dispatch
 import game_task_rules
 
@@ -84,10 +85,12 @@ class Inquiry:
 class Delegation:
     """Adapter owns facts, scope validation and projection, never the choice."""
 
-    def __init__(self, choose, adapter, *, ttl=4.0, book=None):
+    def __init__(self, choose, adapter, *, ttl=4.0, book=None, cooperation=None):
         self.book = book
+        self.cooperation = cooperation or game_cooperation.Cooperation()
         self.choose, self.adapter, self.ttl = choose, adapter, ttl
-        self.instructions = HELP + game_task_rules.MENU + game_task_rules.GUIDE + "\n" + adapter.help
+        self.instructions = (self.cooperation.intro() + "\n" + HELP + game_task_rules.MENU
+                             + game_task_rules.GUIDE + "\n" + adapter.help)
         self.checks = game_task_rules.Checks()
         # The same concise contract survives compaction and in-flight updates.
         # No suggested use, preferred action, expiry or scenario-specific cue.
@@ -110,6 +113,8 @@ class Delegation:
             if rt.delegation or not callable(getattr(rt.driver, "execute_until", None)):
                 raise ValueError("one revocation-aware writer is required")
             self.board, self.rt = board, rt
+            self.cooperation.session = rt.latest.session
+            self.cooperation.owner = board.roles.primary
             self.previous = rt.latest
             rt.delegation = board.delegation = self
 
@@ -121,6 +126,7 @@ class Delegation:
             self.stopping = True
             self.revoke_all("match-end")
             self.checks.observe(self, self.rt.latest, closing=True)
+            self.cooperation.follow(self, self.rt.latest, closing=True)
             self.rt.cv.notify_all()
         if self.worker.ident is not None:
             self.worker.join(5)
@@ -137,6 +143,7 @@ class Delegation:
             **fields,
         )
         self.board.log("local-control", row)
+        self.cooperation.record(row)
         self.history.append(
             {k: row[k] for k in ("id", "grantStep", "via", "status", "frame", "key", "choice", "reason") if k in row}
         )
@@ -163,7 +170,7 @@ class Delegation:
                 for p in self.active.values()
                 if p.deadline > now and p.remaining
             ]
-            view = dict(active=active, recent=list(self.history))
+            view = dict(active=active, recent=list(self.history), **self.cooperation.view())
             if self.checks.recent:
                 view["checks"] = list(self.checks.recent)
             return view
@@ -296,7 +303,6 @@ class Delegation:
 
     def observe(self, sample, events):
         """Called only on a new sample. No network, observation or game call here."""
-        self.checks.observe(self, sample)
         before, self.previous = self.previous, sample
         for p in list(self.active.values()):
             try:
@@ -336,6 +342,10 @@ class Delegation:
                 self._offer(p, sample, matches[0], before)
             except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError) as exc:
                 self._drop(p, "scope-error", detail=str(exc)[:140], notice=True)
+        # A one-frame expiry cannot be replayed. All permissions take precedence
+        # over optional observations of earlier receipts.
+        self.checks.observe(self, sample)
+        self.cooperation.follow(self, sample)
 
     def _offer(self, p, sample, event, before=None):
         if "subject" in p.spec["when"]:
@@ -517,10 +527,12 @@ class Delegation:
             p.inquiry = None
             if not p.remaining:
                 self._drop(p, "exhausted")
-        self.board.log(
-            "local-control",
-            dict(source, at=time(), frame=self.rt.latest.tick, key=job.key, status="receipt", receipt=job.receipt),
-        )
+        row = dict(source, at=time(), frame=self.rt.latest.tick, key=job.key,
+                   fromSampleMs=(None if job.acknowledged is None
+                                 else round((job.acknowledged-job.origin.clock)*1000, 2)),
+                   status="receipt", receipt=job.receipt)
+        self.board.log("local-control", row)
+        self.cooperation.receipt(self, job, row)
 
     def resolve(self, q):
         rt, p = self.rt, q.permit
@@ -563,8 +575,8 @@ class Delegation:
             if "test" in p.spec["when"]:
                 packet["event"]["test"] = deepcopy(p.spec["when"]["test"])
             selected = self.choose(deepcopy(packet))
-            with rt.cv:
-                self._settle(q, selected, packet, round((rt.clock() - start) * 1000, 2))
+            if not isinstance(selected, str) or (selected not in ("X", "Y") and selected not in q.commands):
+                raise ValueError("unknown local option")
         except Exception as exc:  # No retry or new command on unavailable or malformed local inference.
             with rt.cv:
                 self._log(
@@ -575,6 +587,14 @@ class Delegation:
                     reason=type(exc).__name__,
                     notice=self.active.get(p.name) is p,
                 )
+        else:
+            with rt.cv:
+                try:
+                    self._settle(q, selected, packet, round((rt.clock() - start) * 1000, 2))
+                except Exception as exc:
+                    # A registration failure can happen *after* enqueue. Close admission
+                    # under the writer lock; never describe it as a request for a retry.
+                    rt.finish(error="local command registration failed: " + type(exc).__name__)
         finally:
             with rt.cv:
                 if not p.key and p.inquiry is q:

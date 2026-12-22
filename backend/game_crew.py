@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from game_admission import Admission, parse_pacing
 import game_attention
+import game_cooperation
 from game_contingency import StrategyWatch
 from game_loop import CONTINUATION_TOOLS, Loop, SceneSignals, fatal_turn
 from game_turn import Turn
@@ -273,10 +274,12 @@ class AdviceView:
         self.advisor.acknowledge(keys)
 
 
-def tagged_log(log, role):
+def tagged_log(log, role, cooperation=None):
     """Passive readings never enter action-latency denominators."""
 
     def write(name, row):
+        if cooperation and name == "decisions":
+            cooperation.decision(role.name, row)
         channel = name if role.controls or name == "现场原话" else role.name + "-" + name
         log(channel, {**row, "role": role.name})
 
@@ -293,6 +296,8 @@ class MemberLoop(Loop):
         self.watch = None
         self.withdrawal_step = None
         self.shown_advice = set()
+        self.last_team_feedback = None
+        self.offered_team_feedback = None
 
     def validate_binding(self, item):
         self.board.roles.check(self.role, {"steps": [item]}, self.mine)
@@ -357,11 +362,18 @@ class MemberLoop(Loop):
                     "有待再判断的变化可用 wait.stopOn 或 wait.until。已有动作仍有效时无需重发。"
         return hint
 
-    def prepare_packet(self, packet, sample):
+    def prepare_packet(self, packet, sample, *, supplement=False):
         packet["team"] = self.board.view(sample, self.role.name)
         packet["role"] = self.role.name
         if self.board.delegation and self.role.name == self.board.roles.primary:
-            packet["localControl"] = self.board.delegation.view()
+            control = self.board.delegation.view()
+            # Keep current speed and authority visible. Do not repeatedly inject a completed
+            # before/after comparison every time a different actor or object changes.
+            if control.get("feedback") == self.last_team_feedback:
+                control.pop("feedback", None)
+            if not supplement:
+                self.offered_team_feedback = control.get("feedback")
+            packet["localControl"] = control
         if self.watch:
             packet["wokeFor"] = self.watch.wake
             if self.role.name == self.board.roles.primary and self.rt.strategy_watch:
@@ -403,7 +415,7 @@ class MemberLoop(Loop):
     def prepare_supplement(self, packet, sample):
         progress, outstanding, outcomes, waiting, _ = self.work_snapshot(sample)
         packet.update(progress=progress, outcomes=outcomes, outstanding=outstanding, waitingForObservation=waiting)
-        return self.prepare_packet(packet, sample)
+        return self.prepare_packet(packet, sample, supplement=True)
 
     def _attention(self, sample, *, standalone=False):
         """Keep live facts independent of suggestions; attach each opinion once per turn."""
@@ -519,6 +531,8 @@ class MemberLoop(Loop):
             self.log("errors", dict(step=self.step, at=time.time(), phase="tail", error=turn.warning[:200]))
         self.validate_answer(answer, sample)
         self.withdraw(answer, sample)
+        if self.offered_team_feedback is not None:
+            self.last_team_feedback = self.offered_team_feedback
         return answer, released, False, (
             "仅首行已提交，请以回执为准。" if turn.warning else None
         )
@@ -676,9 +690,13 @@ def assemble(
         if not event_driven:
             raise ValueError("Local control requires event-driven observation")
         local_control.bind(board)
+        # Never restore capabilities or present a resumed segment as an entire match.
+        local_control.cooperation.partial = resume
     if sidecar and not event_driven:
         raise ValueError("Local suggestions require event-driven observation")
     if sidecar:
+        if local_control and hasattr(sidecar, "on_opinion"):
+            sidecar.on_opinion = local_control.cooperation.advice
         def read(previous, cursor):
             with rt.cv:
                 if rt.latest is previous and len(rt.events) == cursor and not rt.end.is_set():
@@ -732,6 +750,8 @@ def assemble(
     if event_driven and advisor is not None and hasattr(advisor, "watch"):
         advisor.watch = rt.strategy_watch = StrategyWatch(rt, roles, tools, advisor.lifetime, local_control)
         advisor.context += advisor.watch.brief
+        if local_control:
+            advisor.context += "\n" + game_cooperation.STRATEGY
     for name, role in roles.members.items():
         loop = MemberLoop(
             board,
@@ -744,7 +764,7 @@ def assemble(
                 if role.controls else ""
             ),
             tools,
-            tagged_log(log, role),
+            tagged_log(log, role, local_control.cooperation if local_control else None),
             eyes,
             focus if role.camera else None,
             voice if role.speaks else None,

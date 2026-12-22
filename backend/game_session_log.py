@@ -39,6 +39,14 @@ class SessionLog:
         """Only immutable presentation/evidence copies. Write-ahead action logs stay synchronous."""
         self.deferred.put((function, args))
 
+    def drain(self):
+        """Wait for already enqueued evidence before computing post-game statistics."""
+        done = threading.Event()
+        self.later(done.set)
+        while not done.wait(0.5):
+            if not self.worker.is_alive():
+                raise RuntimeError("Evidence worker stopped before draining")
+
     def _save(self):
         while (task := self.deferred.get()) is not None:
             function, args = task

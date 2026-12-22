@@ -177,7 +177,7 @@ class MatchActor(TerraTask):
             if detail.get("opinionOnly"):
                 self._steer_info["localOpinions"] = [x["id"] for x in
                                                      (detail["opinionOnly"], *detail.get("otherOpinions", ()))]
-            label = ("同一步本地只读建议。沿用现场观察，自行判断。"
+            label = ("同一步的新建议。是否执行看回执，沿用现场观察。"
                      if update.get("adviceOnly") else "同一步的现场补充，局势以新观察为准。")
             payload = label + "仍只提交原步骤一次。\n" + compact(update)
             self.send(

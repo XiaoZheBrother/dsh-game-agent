@@ -4,12 +4,14 @@ import argparse
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import time
 from contextlib import ExitStack
 from pathlib import Path
 
 import game_conditions
+import game_cooperation
 import game_dispatch
 import game_entry
 import game_response_review
@@ -58,6 +60,7 @@ def options(argv=None, *, default_mode="campaign"):
     p.add_argument("--commentary-model", help="Optional separate speech author for --crew only.")
     p.add_argument("--event-driven", action="store_true", help="Wake the active crew on changes and actor watches.")
     p.add_argument("--local-advice-port", type=int, help="Private loopback llama.cpp, GAME_ADVICE_KEY required.")
+    p.add_argument("--local-model-id", help="Local model label for matching past collaboration evidence. Does not select a server.")
     p.add_argument("--local-delegation", action="store_true", help="Offer revocable scoped options to the primary controller. Starts unarmed.")
     p.add_argument("--local-experience", action="store_true",
                    help="Read scoped game notes and link the native post-game review as an unverified candidate.")
@@ -97,6 +100,8 @@ def options(argv=None, *, default_mode="campaign"):
         p.error("local advice requires --event-driven")
     if args.local_delegation and args.local_advice_port is None:
         p.error("local delegation requires --local-advice-port")
+    if args.local_model_id and not game_cooperation.valid_label(args.local_model_id):
+        p.error("expected a local model label, for example model-4B-Q4")
     if args.local_experience and args.local_advice_port is None:
         p.error("local experience requires --local-advice-port")
     if args.attention_weights and args.local_advice_port is None:
@@ -170,6 +175,7 @@ class CampaignTools:
         self.game, self.store, self.guide, self.root = game, store, guide, root
         self.viewer_book = None
         self.local_book = None
+        self.cooperation = None
         self.host = host
         self.channel = getattr(getattr(game,"adapter",None),"channel","1")
         self.mode = mode
@@ -258,6 +264,8 @@ class CampaignTools:
             local = self.store.recall(sample.world)
             query = params.get("query", "")
             more = {}
+            if params.get("topic") == "cooperation" and self.cooperation:
+                more["previousCollaboration"] = self.cooperation.previous
             if self.local_book and isinstance(query, str) and 0 < len(query) <= 100:
                 if prior := self.local_book.recall({"intent": query}, control=False):
                     more["priorGameNotes"] = prior
@@ -470,6 +478,7 @@ def run_owned(args):
         book = ViewerLearning("红警2", sample.session, folder=root, home=getattr(args,"viewer_home",None), resume=bool(binding))
         tools.viewer_book = book
         shared_book = None
+        cooperation = None
         if sidecar_config:
             sidecar_config[1].actions = set(driver.actions)
         if sidecar_config and getattr(args, "local_experience", False):
@@ -482,6 +491,18 @@ def run_owned(args):
             sidecar_config[0].memory = snapshot_book
             tools.local_book = snapshot_book
             trace("local-memory", dict(session=sample.session, status="loaded", **snapshot_book.summary()))
+        if enable_local:
+            profile = [handle.actor.active_model, getattr(args, "local_model_id", None)]
+            previous = []
+            if shared_book:
+                try:
+                    previous = game_cooperation.history(shared_book, book.game, mode, sample.session, profile)
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    trace("errors", dict(phase="cooperation-lookup", error=type(exc).__name__))
+            tools.cooperation = cooperation = game_cooperation.Cooperation(profile, previous)
+            trace("cooperation", dict(session=sample.session, status="prior", profile=profile, records=previous,
+                                      readScope="same-game-mode-models" if all(profile) and shared_book
+                                      else "session-only: no tagged model or notebook"))
         if slow_model:
             tools.manual = tools.manual.replace("用同一会话多想一轮复查局势", "让后台的自己复查局势")
             tools.manual += (
@@ -634,7 +655,8 @@ def run_owned(args):
             if enable_local:
                 from game_delegation import Delegation
                 from ra2_delegation import Field
-                local_control = Delegation(sidecar_config[0].choose_authorized, Field(driver.actions), book=tools.local_book)
+                local_control = Delegation(sidecar_config[0].choose_authorized, Field(driver.actions),
+                                           book=tools.local_book, cooperation=cooperation)
             crew = game_crew.assemble(
                 rt,
                 roles,
@@ -689,6 +711,7 @@ def run_owned(args):
             advisor.close()
         if crew:
             crew.join()
+        trace.drain()
         if rt.fault:
             atomic(root / "待核对.json", {"at": time.time(), "error": rt.fault, "native": rt.result})
             raise RuntimeError(rt.fault)
@@ -756,16 +779,31 @@ def run_owned(args):
                     )
                     evidence["shown"] = game_response_review.examples(evidence)
                     tested = game_response_review.trials(shared_book, book.game, tools.local_book, sample.session, root)
-                    atomic(root / "应变复盘证据.json", dict(evidence, tested=tested))
-                    if evidence["shown"] or tested:
+                    teamwork = cooperation.summary() if cooperation else None
+                    atomic(root / "应变复盘证据.json", dict(evidence, tested=tested, cooperation=teamwork))
+                    if evidence["shown"] or tested or teamwork:
                         controller = crew.loops[crew.board.roles.primary]
                         view = game_response_review.reflect(
-                            controller, rt.latest, rt.result, evidence["shown"], tested, parse_choice, compact
+                            controller, rt.latest, rt.result, evidence["shown"], tested, parse_choice, compact,
+                            collaboration=teamwork
                         )
                         note = dict(session=sample.session, native=rt.result, thread=controller.actor.thread,
                                     reflection=view, responseCases=evidence["shown"], trials=list(tested))
+                        if teamwork:
+                            note["cooperation"] = teamwork
                         atomic(root / "应变自主复盘.json", note)
                         event_id = store.record(mode+"-response-review", note)
+                        if shared_book and teamwork:
+                            try:
+                                saved = game_cooperation.remember(shared_book, book.game, mode, event_id, note)
+                                reason = (None if saved else "partial-session" if teamwork["partial"]
+                                          else "model-not-identified" if not all(teamwork["profile"])
+                                          else "no-explicit-teamwork-note" if not view.get("teamwork")
+                                          else "missing-evidence")
+                                trace("cooperation", dict(session=sample.session, status="review", result=saved,
+                                                          skipped=reason))
+                            except Exception as exc:
+                                trace("errors", dict(phase="cooperation-save", error=type(exc).__name__))
                         if shared_book:
                             records = remember_cases(shared_book, book.game, mode, event_id, note, evidence)
                             revisions = game_response_review.review_previous(

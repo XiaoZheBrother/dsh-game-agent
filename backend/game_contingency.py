@@ -24,7 +24,7 @@ class StrategyWatch:
             "除了基础文本，还可以有两个数组。contingencies:[{owner,if,consider}]，分别是负责分工、可能局面、应对想法，均为文本。"
             "负责分工可选 " + ",".join(sorted(self.owners)) + "。这是交给操作者判断的提议，不能授权。"
             "已确定的条件动作由操作者自己提交 steps 里的 react，命中无需再次推理。"
-            + (f"仍有分歧的选项只有 {roles.primary} 可选择是否交给本地 Qwen。" if local else "")
+            + (f"需现场选择时可提议让副官判断，是否授权和范围仅由 {roles.primary} 决定。" if local else "")
             + "outstanding 和 localControl 如有才是当前登记情况。"
             "另可选 reviewOn:[{event,subject?}]，任选事件 " + ",".join(sorted(self.events))
             + "，可用 subject 指定单个 ID 或用 subjects 数组指定任一 ID。任一条件新命中就重看一次，代替建议有效期内的例行复查。"

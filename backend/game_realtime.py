@@ -102,6 +102,7 @@ class Work:
     finished: Event = field(default_factory=Event)
     receipt: dict | None = None
     completed_tick: int | None = None
+    acknowledged: float | None = None
     missing_parent: bool = False
     progress_end: str | None = None
     movement_members: tuple = ()
@@ -251,14 +252,22 @@ class Runtime:
             t = self.clock()
             try:
                 sample = self.driver.observe()
-                if sample is not None:
-                    self.publish(sample)
-                failures = 0
             except (TimeoutError, ConnectionError, OSError) as exc:
                 failures += 1
                 self.emit("read-error", message=str(exc)[:250], consecutive=failures)
                 if failures >= 12:
                     raise
+            else:
+                # A failed journal write after observing an edge is not a retryable read.
+                # Never keep issuing commands past a partially published revocation.
+                if sample is not None:
+                    with self.cv:
+                        try:
+                            self.publish(sample)
+                        except Exception:
+                            self.finish(error="failed to publish game observation")
+                            raise
+                failures = 0
             self.end.wait(max(0, self.interval - (self.clock() - t)))
 
     def check_current(self, origin, observed_cursor):
@@ -603,7 +612,8 @@ class Runtime:
             result = {"status": "unknown", "reason": str(exc)[:300]}
         if result.get("status") == "not-sent" and result.get("reason") in {"expired","controller stopped","request withdrawn"}:
             result["reason"] = self.interruption(job) or result["reason"]
-        result["elapsed_ms"] = round((self.clock() - started) * 1000, 2)
+        job.acknowledged = self.clock()
+        result["elapsed_ms"] = round((job.acknowledged - started) * 1000, 2)
         with self.cv:
             self.active = None
             if job.plan.pieces:

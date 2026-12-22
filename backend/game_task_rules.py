@@ -127,6 +127,7 @@ class Checks:
         if "expect" not in p.spec:
             return
         rt = owner.rt
+        since = job.acknowledged if job.acknowledged is not None else rt.clock()
         self.pending[job.key] = {
             "key": job.key,
             "via": source["via"],
@@ -137,7 +138,8 @@ class Checks:
             "lessonSource": source.get("lessonSource"),
             "checkMs": p.spec["checkMs"],
             "expect": deepcopy(p.spec["expect"]),
-            "deadline": rt.clock() + p.spec["checkMs"] / 1000,
+            "since": since,
+            "deadline": since + p.spec["checkMs"] / 1000,
             "after": max(rt.latest.tick, job.last_known_tick or 0),
             "sawFalse": False,
         }
@@ -147,6 +149,7 @@ class Checks:
         self.pending.pop(row["key"])
         data = dict(row, result=result, at=time(), frame=sample.tick, session=sample.session)
         owner.board.log("game-checks", data)
+        owner.cooperation.record(dict(via=row["via"], status=result))
         self.recent = (self.recent + [data])[-4:]
         if result in ("unknown", "not-observed") and not rt.end.is_set():
             rt.emit(
@@ -169,7 +172,7 @@ class Checks:
                 self._report(owner, row, sample, "superseded")
             elif sample.clock > row["deadline"]:
                 self._report(owner, row, sample, "not-observed" if row["sawFalse"] else "unknown")
-            elif sample.tick > row["after"]:
+            elif sample.tick > row["after"] and sample.clock >= row["since"]:
                 try:
                     value = game_conditions.level(row["expect"], rt.driver.facts(sample))
                 except (TypeError, ValueError, AttributeError, KeyError, IndexError, OverflowError):

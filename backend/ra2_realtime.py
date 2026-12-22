@@ -553,9 +553,15 @@ class Ra2:
             raise RuntimeError("Battle differs from saved conversation")
         self.session = self.session or world["sessionId"]
         now = Sample(world["sessionId"], world["frame"], world)
-        self.log(
-            "timing", {"at": now.at, "frame": now.tick, "read_ms": round(1000 * (now.clock - start), 2)}
-        )
+        timing = {"at": now.at, "frame": now.tick, "read_ms": round(1000 * (now.clock - start), 2)}
+        # Do not lose an already sampled one-frame revocation on an archive failure.
+        try:
+            if hasattr(self.log, "later"):
+                self.log.later(self.log, "timing", timing)
+            else:
+                self.log("timing", timing)
+        except OSError as exc:
+            raise RuntimeError("Failed to journal a completed observation") from exc
         self.latest = now
         return now
 

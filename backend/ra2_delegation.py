@@ -194,6 +194,26 @@ class Field:
         return False
 
     @staticmethod
+    def effect(sample, command):
+        """Compare the original public subjects only. A missing member is unresolved."""
+        members = {}
+        mine = entities(sample.world, "owned")
+        params = command["params"]
+        units = params["units"]
+        missing = 0
+        for uid in units:
+            try:
+                current = vars(Subject.visible(uid, mine))
+            except ValueError:
+                current = None
+            if not current or current != command["boundMembers"].get(uid):
+                missing += 1
+                continue
+            if len(members) < 6:
+                members[uid] = {k: deepcopy(mine[uid][k]) for k in ("cell","health","mission") if k in mine[uid]}
+        return dict(action=params["action"], members=members, total=len(units), incomplete=missing)
+
+    @staticmethod
     def change(previous, sample, packet):
         prior = entities(previous.world, "owned")
         result = {}

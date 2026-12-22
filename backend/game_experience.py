@@ -58,6 +58,8 @@ class GameExperience:
             if path.name=='character.sqlite3' and path.parent.name=='feiyu-runtime':
                 viewers={r['id']:r for r in read_lessons(game,home=path.parent.parent,cues=tags,limit=10000)}
         for lesson,source,verdict,raw in rows:
+            # Run-specific cooperation reviews have their own mode/model-scoped reader.
+            if str(lesson).startswith('cooperation-note-'):continue
             if lesson in seen:continue
             seen.add(lesson)
             if verdict=='retire':continue

@@ -163,6 +163,7 @@ class Advisory:
         self.stop = threading.Event()
         self.serial = 0
         self.workers = []
+        self.on_opinion = None
 
     def connect(self, read, intentions, ended):
         self.read, self.intentions, self.ended = read, intentions, ended
@@ -307,9 +308,12 @@ class Advisory:
                     self.considering = None
                     if self.versions.get(job.topic) == job.serial:
                         self.versions.pop(job.topic)
-            self.log(
-                "local-advice", dict(row, at=time.time(), elapsedMs=round(1000 * (time.monotonic() - start), 2))
-            )
+            finished = time.monotonic()
+            timing = dict(row, at=time.time(), elapsedMs=round(1000 * (finished - start), 2),
+                          fromSampleMs=round(1000 * (finished - job.clock), 2))
+            self.log("local-advice", timing)
+            if self.on_opinion:
+                self.on_opinion(timing)
 
     def current(self, sample):
         with self.cv:

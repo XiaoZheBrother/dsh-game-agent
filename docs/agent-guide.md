@@ -81,7 +81,9 @@ python backend/ra2_campaign.py --skill "D:/my-ra2/.agents/skills/ra2-battle-cont
 
 - 直接预案和本地授权的 `when`、战略复查的 `reviewOn` 共用事件筛选写法。`subject` 指定一个 ID，`subjects` 指定一组不重复的 ID，只要同一个新事件涉及其中任一对象就命中。两者选填其一。筛选条件不扩大行动范围，动作仍按原先绑定的成员执行，战略复查只唤醒思考。
 - 默认保留原路线。若操作者主动设置 `interruptRoute: true`，本地操作提交成功后，可取消该操作者为同一批成员排队的后续路点。放弃、超时、拒绝或撤销都不会据此取消原路线。此设置不允许打断其他编组、已在执行的操作、独立条件指令或观众指令。
-- 按 `local-control.jsonl` 中的授权名和步骤核对选择、冲突与提交，再用游戏回执确认效果。选中动作不代表已执行。
+- 在 `tasks` 中提供 `do` 时，命中条件后直接执行操作者预设的动作。提供 `options` 才把选择交给本地模型。两者的触发、撤销和实际提交都记在 `local-control.jsonl`。
+- 操作者能从 `localControl.paceMs` 看到本局各阶段的耗时和样本数。用操作编号关联 `team-effects.jsonl` 中同一对象的前后状态与 `game-checks.jsonl` 中预期的核验结果。回执只确认提交，失去视野或后续换令时不能据此判定效果。
+- 启用 `--local-experience` 并用 `--local-model-id` 标明实际使用的本地模型和量化版本，才能跨局保留协作经验。操作者可在局后用 `teamwork` 留下判断。同一游戏、模式和模型组合下，后续对局可按 `topic=cooperation` 查阅带来源的记录。历史判断仅供参考，每局都需要重新授权。
 
 ## 控制台、战役和遭遇战
 
@@ -102,7 +104,7 @@ python backend/ra2_campaign.py --skill "D:/my-ra2/.agents/skills/ra2-battle-cont
 - 多人协作时每轮交一个完整 JSON。各角色的观察有帧号和时效，发给队友的计划与操作回执分开记录。跨职责的混合指令会整组退回，只有一个执行器串行提交。恢复时校验 `crew-threads.json`、`crew-cycles.jsonl` 和操作日志，保留各自尚未读到的回执。遇到缺失的归属记录或未知回执，先查原局，不能重发试错。
 - 其他游戏可用 `game_crew.Roles` 声明分工，提供 `owner(request)` 验证完整指令及嵌套操作，用可选的 `project(role, packet, sample)` 筛选各自需要的观察，再用 `assemble` 接到同一个 `Runtime`。示例在 `backend/ra2_crew.py`。选择何时做什么留给角色，适配器负责权限和数据。
 - `--strategy-interval` 控制例行分析的最小间隔，默认 30 秒。`--strategy-ttl` 默认 90 秒，从观察时刻起算，必须大于前者。过期和跨局建议不再注入。续接要沿用本局的模型分工和搜索权限。
-- 多角色事件模式下，参谋可用 `contingencies` 列出可能变化和建议，由对应操作者决定是否预先提交条件动作、提供本地选择权或继续观察。只有操作者提交的 `steps[].react` 和 `delegate` 才能安排即时应对。条件动作命中后走原有核验队列，本地选择不再重复判断已由有效预案完全覆盖的选项。
+- 多角色事件模式下，参谋可用 `contingencies` 列出可能变化和建议，由对应操作者决定是否预先提交条件动作、提供本地选择权或继续观察。操作者通过 `steps[].react`、`tasks` 或 `delegate` 安排即时应对。条件动作命中后走原有核验队列，本地选择不再重复判断已由有效预案完全覆盖的选项。
 - 参谋可选 `reviewOn` 数组。在建议有效期内，任一指定的新事件或公开事实由假变真，就用最新观察复查一次，无需等到例行间隔。显式咨询仍可优先发起。参谋的文字、复查和咨询均无操作权限。用 `strategy.jsonl` 的 `reviewFor` 对照触发来源，用 `inputs.jsonl`、`triggers.jsonl`、`local-control.jsonl` 和 `dispatch.jsonl` 区分收到建议、选择、触发及实际回执。
 - 参谋在两次分析之间最多暂存 64 个对象最后一次可见的记录。已离开视野的对象标为 `recentlySeen`，带来源步骤和游戏时钟，沿用上述有效期。新游戏适配器可给 `Advisor` 传入 `evidence(state)`，返回以稳定对象 ID 为键的精简记录，值为 `None` 时撤回旧观察。
 - 接其他游戏时，复用 `backend/game_advisor.py` 的 `Advisor`，传给 `game_loop.Loop`。适配器提供玩家可见的状态，将需要及时补充的事件类型放入 `interrupts`。模型支持时会在同一轮判断中补充现场变化，命令仍通过原有的单个执行器预检并等待回执。游戏速度由各自的游戏设置管理。

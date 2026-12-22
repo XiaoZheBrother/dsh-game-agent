@@ -191,9 +191,8 @@ def examples(data, limit=8):
 PROMPT = (
     "\n以下来自本局事件与同一对象后续回执。ms 从事件算，order 仅表示之后有相关命令，"
     "不保证由它触发或达到目的。same-frame-condition 表示同对象的预设条件在这一帧满足。"
-    "leftMs 是离开在册，不能据此判死。qwen 是只读建议，可能来不及看到。"
-    "没有列出命令只表示所查窗口内缺少对应证据。可自行评估哪些值得提前安排、本地顾问是否可靠、"
-    "授权是否要变，结论可以是维持、不授权或没有结论。想留下的新想法可另填"
+    "leftMs 是离开在册，不能据此判死。事件中的 qwen 字段只是生成的建议，可能来不及看到。"
+    "没有列出命令只表示所查窗口内缺少对应证据。可自行评估哪些值得提前安排。想留下的新想法可另填"
     " lessons:[{case:这里的编号,when:适用情况,claim:你的想法,expect:下次看什么来检验}]。"
     "要让下次能实测，可附 probe:{expect:通用公开事实比较式,checkMs:观察窗口}，仅用单层字段或条件计数，排除局内编号。"
     "只作待验证经验，不自动授权。"
@@ -323,12 +322,24 @@ def review_previous(database, game, session, event, items, verdicts):
     return changes
 
 
-def reflect(controller, last, native, observations, tested, parse, compact):
+def reflect(controller, last, native, observations, tested, parse, compact, *, collaboration=None):
     """Reuse the task owner's session, after the writer and every worker have joined."""
     controller.actor.resume_for_review()
     controller.step = controller.board.allocate(controller.role.name, last, "reflection")
     body = "对局已结束。只读复盘，不操作、不播报。原生结算 " + compact(native)
     body += PROMPT + compact(observations)
+    if collaboration:
+        body += (
+            "\n以下是协作记录。partial 为真仅覆盖最近一次恢复后的片段，不能外推整局。"
+            "paceMs 为不同环节的[中位毫秒,样本数]，"
+            "turn 为本人整轮，suggest 是建议计算，toAdvice 从观察到生成建议，choose 是受托判断，"
+            "toReceipt 和 fixedReceipt 是从取样到受托、直接预案的提交回执。"
+            "qwen 只计副官受托过程，fixed 只计独立直接预案，空项无记录。"
+            "armed 是登记，selected 是选中，submitted 是提交，observed 仅表明曾观察到指定预期。"
+            "recent 是部分明细。没有受托提交就无法验证执行效果，不从建议、回执或整局胜负推断成败。"
+            "结合自身判断，可用 teamwork 字段留一句下次分工时值得回看的原话，也可不留。"
+            + compact(collaboration)
+        )
     if tested:
         body += (
             "\n以下是你本局明确标注试验过的旧假设，以及执行回执后在新画面核对的情况。"
@@ -346,4 +357,7 @@ def reflect(controller, last, native, observations, tested, parse, compact):
     reply = controller.validate_answer(
         parse(controller._ask(body, effort="medium", phase="reflection")), last
     )
-    return {k: reply[k] for k in ("review", "lessons", "checks") if k in reply}
+    result = {k: reply[k] for k in ("review", "lessons", "checks") if k in reply}
+    if collaboration and isinstance(reply.get("teamwork"), str) and reply["teamwork"].strip():
+        result["teamwork"] = reply["teamwork"]
+    return result
