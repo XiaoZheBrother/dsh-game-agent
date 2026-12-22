@@ -448,6 +448,122 @@ def test_dormant_actor_plan_has_priority(lab):
     assert t.writes == [("match", "order-group", dict(action="stop", units=["u"]))]
 
 
+def moving(lab, **grant):
+    lab.submit(delegate=[permit(**grant)])
+    jobs = lab.submit(steps=[dict(
+        method="route", params=dict(action="move", units=["u"], cells=[[5, 5], [6, 6], [7, 9]])
+    )])[0]
+    assert lab.rt.execute_one() and len(lab.writes) == 1
+    assert not lab.rt.execute_one()
+    lab.rt.publish(news(2, hp=80))
+    return jobs, lab.local.pending.popleft()
+
+
+def arrive(lab):
+    s = news(3, hp=80)
+    for key in ("owned", "entities"):
+        s.world[key][0]["cell"] = {"x": 5, "y": 5}
+    lab.rt.publish(s)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_only_opted_in_continuations_can_yield(lab, enabled):
+    jobs, q = moving(lab, **({"interruptRoute": True} if enabled else {}))
+    lab.local.resolve(q)
+    arrive(lab)  # Even if a route becomes ready before dispatch, do not send both.
+    assert lab.rt.execute_one()
+    assert lab.writes[-1][2]["cell"] == ({"x": 3, "y": 8} if enabled else {"x": 6, "y": 6})
+    assert not lab.rt.execute_one()
+    if enabled:
+        assert all(j.receipt["status"] == "not-sent" for j in jobs[1:])
+        sent = [j for j in lab.rt.by_id.values() if j.clearance]
+        assert len(sent) == 1 and sent[0].receipt["status"] == "submitted"
+        assert sent[0].request["delegated"]["yielding"] == [j.key for j in jobs[1:]]
+    else:
+        assert not any(j.clearance for j in lab.rt.by_id.values())
+
+
+@pytest.mark.parametrize("decision", ["pass", "return", "reject", "revoke", "expire"])
+def test_failed_or_declined_interruption_does_not_discard_the_route(lab, decision):
+    jobs, q = moving(lab, interruptRoute=True)
+    lab.local.choose = lambda _: {"pass": "X", "return": "Y"}.get(decision, "B")
+    lab.local.resolve(q)
+    if decision == "revoke":
+        lab.submit(revoke=["g"])
+    elif decision == "expire":
+        lab.clock[0] += 4.2
+    elif decision == "reject":
+        orig = lab.driver._write
+        lab.driver._write = lambda *_: dict(status="rejected")
+        assert lab.rt.execute_one() and not jobs[1].finished.is_set()
+        lab.driver._write = orig
+    arrive(lab)
+    assert lab.rt.execute_one() and lab.writes[-1][2]["cell"] == {"x": 6, "y": 6}
+    assert jobs[1].receipt["status"] == "submitted"
+
+
+@pytest.mark.parametrize("block", ["viewer", "other-owner", "new", "partial", "ordinary", "viewer-input"])
+def test_route_interruption_cannot_steal_control(lab, block):
+    jobs, q = moving(lab, interruptRoute=True)
+    tail = jobs[1]
+    if block == "viewer":
+        tail.viewer = {"id": "v"}
+    elif block == "other-owner":
+        lab.local.board.owners[int(tail.key.split(".")[0])] = "base"
+    elif block == "new":
+        lab.submit(steps=[dict(method="act", params=dict(action="stop", unit="u"))])
+    elif block == "partial":
+        scope = frozenset(("entity:u", "entity:v"))
+        tail.plan = game_dispatch.Plan(scope, replaces=scope)
+    elif block == "ordinary":
+        tail.request.pop("routeTail")
+    elif block == "viewer-input":
+        lab.rt.priority_input(dict(id="v"))
+    lab.local.resolve(q)
+    assert not any(j.clearance for j in lab.rt.by_id.values())
+
+
+def test_subject_list_filters_raw_contacts_and_dynamic_targets(lab):
+    spec = permit(when=dict(event="contact", subjects=["e", "z"]),
+                  options=[dict(action="attack", units=["u"], targetOwner=7)])
+    lab.submit(delegate=[spec])
+    lab.rt.publish(news(2, extra=[contact("other")]))
+    assert not lab.local.pending
+    lab.rt.publish(news(3, extra=[contact("other"), contact("e"), contact("outside")]))
+    q = lab.local.pending.popleft()
+    assert q.event["ids"] == ["e"] and list(q.commands) == ["A"]
+    assert q.commands["A"][1]["params"]["target"] == "e"
+
+
+def test_an_independently_conditioned_route_is_not_the_previous_routes_tail(lab):
+    lab.submit(delegate=[permit(interruptRoute=True)])
+    jobs = lab.submit(steps=[
+        dict(method="act", params=dict(action="move", unit="u", cell=dict(x=5, y=5))),
+        dict(method="route", after="arrived", when=dict(event="contact"),
+             params=dict(action="move", units=["u"], cells=[[6, 6], [7, 9]])),
+    ])[0]
+    assert lab.rt.execute_one()
+    lab.rt.publish(news(2, hp=80))
+    lab.local.resolve(lab.local.pending.popleft())
+    assert not any(j.clearance for j in lab.rt.by_id.values())
+    assert all(not j.yield_to and not j.finished.is_set() for j in jobs[1:])
+
+
+def test_cannot_forge_a_route_tail_in_a_direct_order(lab):
+    with pytest.raises(ValueError):
+        lab.submit(steps=[dict(method="act", params=dict(action="stop", unit="u"), routeTail=True)])
+    assert not lab.rt.pending
+
+
+@pytest.mark.parametrize("bad", [dict(interruptRoute=1), dict(when={"subjects": ["u"]}),
+    dict(when={"event": "damage", "subject": "u", "subjects": ["v"]}),
+    *(dict(when={"event": "damage", "subjects": v}) for v in ([], "u", [True], ["x", "x"], [1,"1"]))])
+def test_bad_compact_scope_cannot_widen_an_event(lab, bad):
+    with pytest.raises(ValueError):
+        lab.submit(delegate=[permit(**bad)])
+    assert not lab.local.active
+
+
 def test_optional_adapter_error_does_not_stop_game(lab):
     t = lab
     t.submit(delegate=[permit()])

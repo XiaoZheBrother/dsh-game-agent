@@ -120,6 +120,7 @@ class Work:
     ready_tick: int | None = None
     release_follow: Callable[[], None] | None = None
     clearance: Callable[[], str | None] | None = None
+    yield_to: str | None = None
 
     @property
     def last_known_tick(self):
@@ -470,6 +471,8 @@ class Runtime:
                 return
             now = self.clock()
             for job in game_dispatch.ordered(self.pending, self.served):
+                if job.yield_to is not None:
+                    continue
                 req = job.request
                 limit = req.get("expiresMs")
                 dep = req.get("after")

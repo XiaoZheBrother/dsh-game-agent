@@ -595,7 +595,7 @@ class Loop:
                 validate(item)
             if item.keys() & {"subject", "test", "afterMs", "event"}:
                 raise ValueError("predicate outside when")
-            if item.keys() & {"afterArrival", "afterObservation", "cancelOn", "arrivalRadius"}:
+            if item.keys() & {"afterArrival", "afterObservation", "cancelOn", "arrivalRadius", "routeTail"}:
                 raise ValueError("reserved continuation fields")
             if "react" in item and (type(item["react"]) is not bool or (
                     item["react"] and not item.get("membersFrom") and not (item.get("when") or {}).keys() - {"afterMs"})):

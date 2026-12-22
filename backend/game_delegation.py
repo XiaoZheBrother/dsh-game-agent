@@ -17,8 +17,27 @@ from time import time
 import game_conditions
 import game_dispatch
 
-HELP = """本局多一种可选工具。你仍是操作负责人，本地 Qwen 默认只建议。你可以自主授予、收回有限操作权，或一直不授。仅你在答复顶层提交的 delegate 数组有效，可与 steps 一起提交。每项都写 id(自取短名)、when、durationMs(从登记起的有效毫秒)、uses(最多提交几次)、options(允许的动作列表)，可加 intent 表达判断意图。when 用 event 和可选 subject，或用 test(由不成立变为成立，登记时已成立也算)，也可同时指定事件与 test。每次匹配，本地可选其中一个提交、放弃或交回。已下达的新指令优先；localControl 显示仍有效的范围和近期结果。顶层 revoke:[授权名] 收回，["*"] 全收回；同名重授替代旧授权。撤回影响尚未提交的操作。仅限本局，恢复连接后不自动恢复授权。"""
+HELP = """本局多一种可选工具。你仍是操作负责人，本地 Qwen 默认只建议。你可以自主授予、收回有限操作权，或一直不授。仅你在答复顶层提交的 delegate 数组有效，可与 steps 一起提交。每项都写 id(自取短名)、when、durationMs(从登记起的有效毫秒)、uses(最多提交几次)、options(允许的动作列表)，可加 intent 表达判断意图。when 用 event 和可选 subject，或用 test(由不成立变为成立，登记时已成立也算)，也可同时指定事件与 test。每次匹配，本地可选其中一个提交、放弃或交回。与受托操作冲突的新直令优先，直令之间仍按原队列调度。localControl 显示仍有效的范围和近期结果。顶层 revoke:[授权名] 收回，["*"] 全收回；同名重授替代旧授权。撤回影响尚未提交的操作。仅限本局，恢复连接后不自动恢复授权。"""
+HELP += (
+    "\nwhen.subjects 可替代单个 subject，按指定 ID 中任一对象触发，仅传递命中的 ID。"
+    "触发范围不改变 options 里的执行者。interruptRoute 默认 false；为 true 时，你允许本地应变"
+    "在提交成功后取代你对相同成员尚未发出的后续路点。新指令、已在执行的操作、观众指令与独立条件指令仍优先。"
+)
 LETTERS = "ABCDEFGHIJKLMNOP"
+
+
+def _events(events, rule):
+    subjects = rule.get("subjects")
+    scope = set(map(str, subjects)) if subjects else None
+    for event in events:
+        if not game_conditions.event_matches(event, rule):
+            continue
+        if scope is None:
+            yield event
+        else:
+            ids = [str(i) for i in event.get("ids", ()) if str(i) in scope]
+            if ids:
+                yield dict(event, ids=ids)
 
 
 @dataclass
@@ -67,8 +86,9 @@ class Delegation:
         # The same concise contract survives compaction and in-flight updates.
         # No suggested use, preferred action, expiry or scenario-specific cue.
         self.menu = (
-            "顶层可选 delegate:[{id,when,durationMs,uses,options,intent?}] 让本地 Qwen 在范围内择一、放弃或交回。"
-            "when 用 {event,subject?,test?} 或 {test}。revoke:[id] 撤回，[\"*\"] 全收回。"
+            "顶层可选 delegate:[{id,when,durationMs,uses,options,intent?,interruptRoute?}] 本地 Qwen 可择一、放弃或交回。"
+            "when 用 {event,subject?,test?} 或 {test}，单个 subject 可换 subjects 数组。"
+            "interruptRoute:true 允许中断同成员未发的后续路点，默认不打断。revoke:[id] 撤回，[\"*\"] 全收回。"
             + getattr(adapter, "option_format", "")
         )
         self.active, self.changes, self.keys = {}, {}, {}
@@ -135,8 +155,11 @@ class Delegation:
             return dict(active=active, recent=list(self.history))
 
     def _compile(self, role, spec, origin, step):
-        if not isinstance(spec, dict) or spec.keys() - {"id", "when", "uses", "durationMs", "options", "intent"}:
+        fields = {"id", "when", "uses", "durationMs", "options", "intent", "interruptRoute"}
+        if not isinstance(spec, dict) or spec.keys() - fields:
             raise ValueError("unknown delegation fields")
+        if type(spec.get("interruptRoute", False)) is not bool:
+            raise ValueError("interruptRoute must be a boolean")
         if not isinstance(spec.get("id"), str) or not re.fullmatch(r"[\w.-]{1,64}", spec["id"]):
             raise ValueError("missing/invalid delegation id")
         for name in ("durationMs", "uses"):
@@ -145,9 +168,14 @@ class Delegation:
         if not isinstance(spec.get("intent", ""), str):
             raise ValueError("invalid delegation intent")
         rule = spec.get("when")
-        game_conditions.validate_rule(rule, self.rt.driver)
-        if not rule or rule.keys() - {"event", "subject", "test"}:
+        if not isinstance(rule, dict) or not rule or rule.keys() - {"event", "subject", "subjects", "test"}:
             raise ValueError("delegate.when requires a public event or test")
+        if "subjects" in rule:
+            ids = rule["subjects"]
+            if ("event" not in rule or "subject" in rule or not isinstance(ids, list) or not ids
+                    or not all(game_conditions.key(i) for i in ids) or len(set(map(str, ids))) != len(ids)):
+                raise ValueError("subjects requires an event and distinct IDs instead of subject")
+        game_conditions.validate_rule({k: v for k, v in rule.items() if k != "subjects"}, self.rt.driver)
         if "event" in rule and rule["event"] not in self.adapter.events:
             raise ValueError("unsupported local event")
         options = spec.get("options")
@@ -251,7 +279,7 @@ class Delegation:
                 rule = p.spec["when"]
                 if "event" in rule:
                     # The actor chose raw events, not a debounced notification.
-                    matches = [e for e in events if game_conditions.event_matches(e, rule)]
+                    matches = list(_events(events, rule))
                 else:
                     matches = [{"kind": "test", "tick": sample.tick}] if rising else []
                 if not matches or not level or p.busy or not p.remaining or self.active.get(p.name) is not p:
@@ -312,7 +340,25 @@ class Delegation:
             return "condition-changed"
         return None
 
-    def _check(self, q, entry):
+    def _may_yield(self, q, job, claims):
+        """Only a compiled, unstarted tail of this owner's existing movement."""
+        if not q.permit.spec.get("interruptRoute"):
+            return False
+        req = job.request
+        if (job is self.rt.active or job.selected or job.viewer is not None or job.clearance
+                or job.withdrawn or job.plan.pieces or job.plan.claims != job.plan.replaces
+                or not job.plan.replaces.issubset(claims)
+                or not req.get("afterArrival") or req.get("routeTail") is not True or req.get("react")
+                or job.missing_parent):
+            return False
+        parent = self.rt.by_id.get(req.get("after"))
+        step, _, _ = job.key.partition(".")
+        return bool(
+            parent and parent.plan.replaces == job.plan.replaces and parent.key.partition(".")[0] == step
+            and step.isdecimal() and self.board.owner_of(int(step)) == q.permit.owner
+        )
+
+    def _check(self, q, entry, yielding=None):
         n, command, claims = entry
         if reason := self._stale(q):
             return reason
@@ -327,9 +373,10 @@ class Delegation:
         for job in [*self.rt.pending, self.rt.active]:
             if job is None or job.key == q.permit.key or claims.isdisjoint(job.plan.replaces):
                 continue
-            # Even a dormant actor branch outranks a delegated choice. A
-            # submitted local order must never expire its predecessor.
-            return "conflicting-order"
+            if not self._may_yield(q, job, claims):
+                return "conflicting-order"
+            if yielding is not None:
+                yielding.append(job.key)
         if any((prev := self.rt.last_change.get(k)) and prev.completed_cursor > q.cursor for k in claims):
             return "newer-action"
         return None
@@ -349,11 +396,14 @@ class Delegation:
         if selected not in q.commands or p.remaining <= 0:
             raise ValueError("unknown or exhausted option")
         entry = q.commands[selected]
-        if reason := self._check(q, entry):
+        yielding = []
+        if reason := self._check(q, entry, yielding):
             self._log(p, "ignored", reason=reason, notice=True, **extra)
             return
         n, request, _ = entry
         source = dict(id=p.name, grantStep=p.step, question=q.serial, option=n + 1, trigger=q.event.get("index"))
+        if yielding:
+            source["yielding"] = yielding
         if extra.get("ballot", {}).get("recalls"):
             source["recalledLessonIds"] = [r["id"] for r in extra["ballot"]["recalls"]]
         command = dict(deepcopy(request), delegated=source, expiresMs=max(0, (q.deadline - rt.clock()) * 1000))
@@ -372,6 +422,8 @@ class Delegation:
         )
         p.key = key
         self.keys[key] = source
+        for prior in yielding:
+            rt.by_id[prior].yield_to = key
         p.used += 1
         for claim in entry[2]:
             # Other concurrent local requests cannot undo this one.
@@ -380,6 +432,14 @@ class Delegation:
 
     def closed(self, job):
         source = self.keys[job.key]
+        # Keep every waypoint until the writer actually gets a receipt. On
+        # rejection, withdrawal or expiry a still-valid route can proceed.
+        for key in source.get("yielding", ()):
+            prior = self.rt.by_id[key]
+            if prior.yield_to == job.key:
+                prior.yield_to = None
+                if not prior.finished.is_set() and job.receipt["status"] in ("submitted", "confirmed"):
+                    prior.withdrawn = "route superseded by " + job.key
         p = self.active.get(source["id"])
         if p and p.key == job.key:
             p.key = None
