@@ -1,10 +1,10 @@
 // One native client per match. The Python reader observes independently.
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { appendFileSync, existsSync } from 'node:fs';
-import { submitPlayerOrder } from './player-link.mjs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { submitPlayerOrder, retireInactiveLink } from './player-link.mjs';
 
 const [scripts, channel, port, journal, permit] = process.argv.slice(2);
 const load = name => import(pathToFileURL(resolve(scripts, name + '.ts')).href);
@@ -148,6 +148,11 @@ async function approve(reviewFrame) {
   if(line.done)return false;
   const validation=JSON.parse(line.value);
   return validation.id===req.id && validation.approved===true && canWrite();
+}
+const route=resolve(dirname(permit),'.player-ui');
+if(process.env.DSH_RA2_PLAYER_UI==='1' && existsSync(route) &&
+    JSON.parse(readFileSync(route,'utf8')).channel===channel) {
+  await retireInactiveLink(dirname(permit),'writer');
 }
 reply({ready:true});
 for await (const line of input) {

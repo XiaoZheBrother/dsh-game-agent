@@ -567,7 +567,10 @@ def test_failed_or_declined_interruption_does_not_discard_the_route(lab, decisio
         lab.clock[0] += 4.2
     elif decision == "reject":
         orig = lab.driver._write
-        lab.driver._write = lambda *_: dict(status="rejected")
+        def reject(*_, review):
+            assert review(lab.driver.check.read("observe"))
+            return dict(status="rejected")
+        lab.driver._write = reject
         assert lab.rt.execute_one() and not jobs[1].finished.is_set()
         lab.driver._write = orig
     arrive(lab)

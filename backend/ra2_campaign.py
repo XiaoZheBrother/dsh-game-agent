@@ -95,8 +95,6 @@ def options(argv=None, *, default_mode="campaign"):
         help="Review stale scene commentary before playback (milliseconds from observation).",
     )
     args=p.parse_args(argv)
-    if args.event_driven and not args.crew:
-        p.error("event-driven play requires --crew")
     if args.local_advice_port is not None and not args.event_driven:
         p.error("local advice requires --event-driven")
     if args.local_delegation and args.local_advice_port is None:
@@ -112,6 +110,8 @@ def options(argv=None, *, default_mode="campaign"):
             p.error("Supply the current mission briefing with --brief")
         args.brief="遭遇战。本局设置及结果以当前游戏显示为准。"
     game_entry.defaults(args)
+    if args.event_driven and not args.crew:
+        p.error("event-driven play requires --crew")
     return args
 
 

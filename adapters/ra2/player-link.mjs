@@ -2,7 +2,7 @@
 // A request can ask only for selection by ID, movement or a visible target.
 // Only the existing single writer talks to the native command slot, including pans.
 import { randomUUID } from 'node:crypto';
-import { appendFileSync,existsSync,readFileSync,unlinkSync,writeFileSync } from 'node:fs';
+import { appendFileSync,existsSync,lstatSync,readFileSync,renameSync,unlinkSync,writeFileSync } from 'node:fs';
 import { createServer,createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join,basename,dirname } from 'node:path';
@@ -20,6 +20,43 @@ const receive=async it=>{
 };
 const lines=s=>createInterface({input:s,crlfDelay:Infinity})[Symbol.asyncIterator]();
 const pages=new WeakSet();
+
+// A crash may leave an exclusive marker. Never take it from a live owner,
+// an unidentifiable earlier build or a recorder whose endpoint still answers.
+function gone(pid) {
+  if(!Number.isInteger(pid) || pid<=0 || pid>0x7fffffff)return false;
+  try { process.kill(pid,0); return false; }
+  catch(e) { return e.code==='ESRCH'; }
+}
+async function unreachable(key) {
+  const socket=createConnection(endpoint(key));
+  try {
+    return await new Promise(resolve=>{
+      socket.setTimeout(1500,()=>resolve(false));
+      socket.once('connect',()=>resolve(false));
+      socket.once('error',e=>resolve(['ENOENT','ECONNREFUSED'].includes(e.code)));
+    });
+  } finally { socket.destroy(); }
+}
+export async function retireInactiveLink(root,kind) {
+  if(!['ui','writer'].includes(kind))throw Error('Unknown player binding');
+  const path=join(root,'.player-'+kind), guard=path+'.checking';
+  if(!existsSync(path))return;
+  writeFileSync(guard,String(process.pid),{flag:'wx',mode:0o600});
+  try {
+    if(!existsSync(path))return;
+    const stat=lstatSync(path);
+    if(!stat.isFile() || stat.size>4096)throw Error('Invalid player binding');
+    const original=readFileSync(path,'utf8'), old=JSON.parse(original);
+    if(!gone(old.pid) || (kind==='writer'
+        ? !/^\.writer-[\da-f]{32}$/.test(old.writer) || !gone(old.helper)
+        : !uuid.test(old.key) || !(await unreachable(old.key))) ||
+        readFileSync(path,'utf8')!==original) {
+      throw Error('Active or unverified player binding. Inspect the original session before resuming.');
+    }
+    renameSync(path,path+'.retired-'+randomUUID());
+  } finally { unlinkSync(guard); }
+}
 
 export function checkedReply(req,message,reviewed) {
   const spec=req.params, value=message.result;
@@ -114,7 +151,9 @@ export async function attachPlayerHost({page,channel,session,pageId,root,query,d
     await once(server,'listening');
     if(page.isClosed() || page.url()!==address)throw Error('recorder navigated');
     await read();
-    writeFileSync(route,JSON.stringify({key,channel,session,pageId}),{flag:'wx',mode:0o600});
+    await retireInactiveLink(root,'ui');
+    if(page.isClosed() || page.url()!==address)throw Error('recorder navigated');
+    writeFileSync(route,JSON.stringify({key,channel,session,pageId,pid:process.pid}),{flag:'wx',mode:0o600});
   } catch(e) {pages.delete(page);server.close();throw e}
   const close=()=>{
     if(stopped)return;

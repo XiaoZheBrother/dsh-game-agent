@@ -5,7 +5,7 @@ import threading
 import pytest
 
 from test_game_delegation import lab as _lab
-from test_game_delegation import news, permit
+from test_game_delegation import contact, news, permit
 from test_realtime_delivery import eventually
 
 lab = _lab
@@ -15,6 +15,35 @@ def task(**extra):
     spec = permit(intent="现场目标")
     spec["do"] = spec.pop("options")[0]
     return dict(spec, **extra)
+
+
+@pytest.mark.parametrize("source", ["direct-task", "qwen-task", "qwen"])
+@pytest.mark.parametrize("edge", ["contact", "ownership", "valid"])
+def test_last_native_observation_revalidates_every_delegated_order(lab, source, edge):
+    t = lab
+    spec = task() if source == "direct-task" else permit(intent="临场判断")
+    if source != "qwen":
+        spec["until"] = {"event": "contact"}
+        t.submit(tasks=[spec])
+    else:
+        if edge == "contact":
+            # A one-shot delegate has no until clause. Check loss of visibility instead.
+            edge = "hidden"
+        t.submit(delegate=[spec])
+    t.rt.publish(news(2,hp=80))
+    if source != "direct-task":
+        t.local.choose = lambda _: "A"
+        t.local.resolve(t.local.pending.popleft())
+    checks = []
+    def write(*args, review=None):
+        assert review is not None
+        checks.append(review(news(3,hp=80).world))
+        checks.append(review(news(4,hp=80,hidden=edge=="hidden",owner=2 if edge=="ownership" else 1,
+                                  extra=[contact()] if edge=="contact" else []).world))
+        return {"status":"submitted" if checks[-1] else "not-sent"}
+    t.driver._write = write
+    assert t.rt.execute_one()
+    assert checks == [True,edge=="valid"]
 
 
 def test_task_survives_intervening_moves_without_authorizing_model(lab):

@@ -12,6 +12,15 @@ from ra2_crew import roles
 from ra2_realtime import dispatch_plan, sanitize
 
 
+def test_camera_pan_is_not_the_time_of_a_player_ui_order():
+    from game_response_review import _accepted
+    job={"request":{"method":"order-group","params":{"action":"move","units":["u"]}}}
+    rec={"at":10,"receipt":{"via":"player-ui","status":"submitted","request":"click",
+                            "settled":[{"id":"pan","action":"camera","state":"submitted"}]}}
+    sent={"pan":{"at":4,"params":{"action":"camera"}}}
+    assert list(_accepted(job,rec,sent))==[(10,job,rec)]
+
+
 def op(machine, count=1, **extra):
     return {"method": "run", "params": {"ids": machine.split(), "count": count}, **extra}
 

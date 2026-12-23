@@ -286,6 +286,40 @@ def test_public_prior_members_and_no_predicted_spawn():
         ra2_attention.bind_members(step, prior, source, Sample("different", 6, here.world))
 
 
+@pytest.mark.parametrize("change", ["none", "hostile", "member", "hidden", "target", "player"])
+def test_last_native_garrison_review_cannot_become_an_attack(change):
+    actual = world(3)
+    unit = {"id": "m", "kind": "infantry", "type": "M", "owner": 1, "relation": "self"}
+    actual.world["owned"].append(unit)
+    actual.world["entities"].append(unit)
+    game = Ra2.__new__(Ra2)
+    game.actions = {"attack"}
+    game.garrisoned = set()
+    game.check = NS(read=lambda _: actual.world)
+    def write(*a, review):
+        last = copy.deepcopy(actual.world)
+        last["frame"] = 5
+        if change=="hostile":
+            last["entities"][0].update(owner=7,relation="enemy")
+        elif change=="target":
+            last["entities"][0]["type"]="other"
+        elif change=="member":
+            last["owned"][-1]["type"]="other"
+        elif change=="hidden":
+            last["entities"]=[e for e in last["entities"] if e["id"]!="m"]
+        elif change=="player":
+            last["player"]=9
+        return {"status":"submitted" if review(last) else "not-sent"}
+    game._write=write
+    req={"method":"garrison","params":{"units":["m"],"target":"a"}}
+    result=game.execute_until(req,actual,actual,lambda:2500)
+    if change=="none":
+        assert result["status"]=="submitted"
+        assert result["checkedFrame"]==result["checkedRoster"]["frame"]==5
+    else:
+        assert result["status"]=="not-sent" and not game.garrisoned
+
+
 def test_binding_uses_verified_dispatch_identities_if_intent_preceded_their_return():
     # A player authorized an entry before the previous exit had become visible.
     draft, actual, later = world(1), world(3), world(6)
@@ -296,7 +330,10 @@ def test_binding_uses_verified_dispatch_identities_if_intent_preceded_their_retu
     game.actions = {"attack"}
     game.garrisoned = set()
     game.check = NS(read=lambda _: actual.world)
-    game._write = lambda *a: {"status": "submitted", "commandId": "receipt"}
+    def write(*args, review):
+        assert review(game.check.read("observe"))
+        return {"status": "submitted", "commandId": "receipt"}
+    game._write = write
     entered = {"method": "garrison", "params": {"units": ["m"], "target": "a"}}
     receipt = game.execute_until(entered, draft, actual, lambda: 2500)
     assert receipt["status"] == "submitted"

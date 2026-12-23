@@ -91,6 +91,22 @@ class Execution:
         frames = [p["checkedFrame"] for p in parts if type(p.get("checkedFrame")) is int]
         if frames:
             result["checkedFrame"] = max(frames)
+        # Preserve the same evidence as a native batch, but only if every
+        # separate write has one matching receipt and a distinct command ID.
+        if accepted == len(plan.pieces) == len(parts) == len(result["settled"]):
+            completed = []
+            for i, (piece, part) in enumerate(zip(plan.pieces,parts)):
+                if len(part.get("settled",())) != 1:
+                    break
+                event = part["settled"][0]
+                command = event.get("id")
+                if (not isinstance(command,str) or not command or command != part.get("commandId")
+                        or event.get("state") not in {"submitted","confirmed"}
+                        or not event.get("action") or event["action"] != piece.get("params",{}).get("action")):
+                    break
+                completed.append(dict(index=i, action=event["action"], commandId=command, state=event["state"]))
+            if len({p["commandId"] for p in completed}) == len(parts):
+                result["completed"] = completed
         return result
 
 

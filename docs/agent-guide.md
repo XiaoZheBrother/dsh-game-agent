@@ -54,7 +54,7 @@ Invoke-RestMethod 'http://127.0.0.1:3098/api/game/records'
 
 ## 五角色协作
 
-在 `main` 源码目录运行下例。准备好上面的配套依赖、已登录的 Codex CLI 和已连接的游戏客户端。将示例路径、频道、任务简报与模型名换成本机实际值。独立运行时保持控制台的自主操作关闭。
+在游戏插件安装目录或源码目录运行下例。准备好上面的配套依赖、已登录的 Codex CLI 和已连接的游戏客户端。将示例路径、频道、任务简报与模型名换成本机实际值。独立运行时保持控制台的自主操作关闭。
 
 ```powershell
 python backend/ra2_campaign.py --skill "D:/my-ra2/.agents/skills/ra2-battle-control" --channel trial --persona "D:/my-agent/SOUL.md" --brief "当前关卡显示的任务目标" --output "D:/my-games/team-001" --live-backend "D:/plugins/dsh-live-studio/backend" --crew --model "<操作模型>" --strategy-model "<参谋模型>"
@@ -137,6 +137,12 @@ python backend/ra2_campaign_memory.py --experience "D:/my-games/experience.sqlit
 - `concurrentWaits` 统计所有操作方同时等待长请求的时间。仅在分析报告中把单次耗时至少 20 秒的请求标为长请求。这个口径不影响发令，也不能单凭重叠认定模型被限流。
 
 复用到其他游戏时，适配器负责提供带对局标识与时钟的 `Sample`，实现 `observe`、`diff`、`ready`、`execute`。有独立预检或批处理时，在 `execute_until` 的每次实际发送前复验剩余有效期，并用 `stop_writing` 阻止终局后的新操作。把游戏专有的动作、可见范围与预期验证交给 `Loop` 的工具及回调。通用调度器不指定玩法。
+
+### 从旧版升级
+
+先结束正在控制的对局，保留原有配置和 `experience` 指向的数据库。直播工作室升级到 v0.2.0-alpha.6 后再更新游戏包。核对控制台与战役的后端路径、版本摘要、频道和经验库，重新确认新版本的摘要后再启动。战役经验不会替你授权副手。使用观众建议需另装工作台 v0.6.0 并启用[观众经验](https://github.com/XiaoZheBrother/dsh-bilibili-dafeiyu/blob/main/docs/workbench.md#观众经验)。
+
+客户端只在能排除旧进程仍在使用绑定时回收旧绑定。若旧文件缺少进程信息或出现遗留的 `.checking` 文件，请先检查控制进程和频道，再处理残留，避免两个执行器争用游戏。
 
 ## 成功与经验边界
 

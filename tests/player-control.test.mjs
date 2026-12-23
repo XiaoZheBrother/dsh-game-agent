@@ -2,7 +2,38 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {indicators,verifySelection} from '../adapters/ra2/player-bars.mjs';
 import {preflight,playerOrder} from '../adapters/ra2/player-order.mjs';
-import {checkedReply} from '../adapters/ra2/player-link.mjs';
+import {checkedReply, retireInactiveLink} from '../adapters/ra2/player-link.mjs';
+import {randomUUID} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync,existsSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+
+test('a stale player binding can be retired only after every owner has exited',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'game-link-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const file=join(root,'.player-writer');
+  const pid=spawnSync(process.execPath,['-e','']).pid;
+  const writer='.writer-'+randomUUID().replaceAll('-','');
+  for(const data of [{writer,pid,helper:process.pid},{writer,pid:process.pid,helper:pid},{writer,pid}]){
+    writeFileSync(file,JSON.stringify(data));
+    await assert.rejects(retireInactiveLink(root,'writer'));
+    assert.deepEqual(JSON.parse(readFileSync(file,'utf8')),data);
+  }
+  writeFileSync(file,JSON.stringify({writer,pid,helper:pid}));
+  await retireInactiveLink(root,'writer');
+  assert.equal(existsSync(file),false);
+  const ui=join(root,'.player-ui');
+  const key=randomUUID();
+  for(const data of [{key},{key,pid:process.pid}]){
+    writeFileSync(ui,JSON.stringify(data));
+    await assert.rejects(retireInactiveLink(root,'ui'));
+    assert.ok(existsSync(ui));
+  }
+  writeFileSync(ui,JSON.stringify({key,pid}));
+  await retireInactiveLink(root,'ui');
+  assert.equal(existsSync(ui),false);
+});
 
 const bounds={x:0,y:0,width:1024,height:768};
 const object=(id,x)=>({id,kind:'infantry',type:'sample',relation:'unknown',owner:12,

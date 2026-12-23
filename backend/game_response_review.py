@@ -87,6 +87,10 @@ def _accepted(job, rec, sent):
         return
     if receipt["status"] not in ("submitted", "confirmed"):
         return
+    if receipt.get("via") == "player-ui":
+        # The native journal describes the camera pan, not the subsequent click.
+        yield rec["at"], job, rec
+        return
     cid = receipt.get("commandId")
     if not cid and len(successes) == 1:
         cid = successes[0]["id"]

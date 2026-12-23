@@ -433,6 +433,16 @@ class ReplayTests(unittest.TestCase):
             "method": "batch",
             "params": {"orders": [{"action": "produce", "type": "pawn", "count": 2}]},
         }
+        from game_dispatch import Execution
+        from ra2_realtime import dispatch_plan
+        from types import SimpleNamespace
+        plan = dispatch_plan(a["request"], SimpleNamespace(world={"sidebar":[]}))
+        parts = [dict(status="submitted",commandId=p["id"],settled=[p]) for p in b["receipt"]["settled"]]
+        combined = Execution(parts[:-1]).close(parts[-1],plan)
+        stream(self.home,"dispatch",a,dict(b,receipt=combined))
+        self.assertEqual(["3.1/1","3.1/2"],[r[1] for r in accepted_orders(self.home,"one")[0]])
+        parts[1]["commandId"]="unrelated"
+        self.assertNotIn("completed",Execution(parts[:-1]).close(parts[-1],plan))
         stream(self.home, "dispatch", a, b)
         self.assertEqual(["3.1/1", "3.1/2"], [r[1] for r in accepted_orders(self.home, "one")[0]])
         b["receipt"]["completed"][1]["index"] = 0

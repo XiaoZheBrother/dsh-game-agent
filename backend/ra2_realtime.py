@@ -869,15 +869,28 @@ class Ra2:
         approved_frame = v["frame"]
 
         def review_scope(view):
-            nonlocal approved_frame
+            nonlocal approved_frame, roster
             try:
                 if (view.get("sessionId") != origin.session or type(view.get("frame")) is not int
-                        or not hasattr(remaining_ms, "check_sample")):
+                        or view.get("player") != v.get("player")):
                     return False
                 current = Sample(origin.session, view["frame"], view)
-                if remaining_ms.check_sample(current) or current.tick < approved_frame:
+                check = getattr(remaining_ms,"check_sample",None)
+                if "delegated" in request and not check:
+                    return False
+                if (check and check(current)) or current.tick < approved_frame:
+                    return False
+                if request.get("when") and not self.ready(request["when"], current):
+                    return False
+                if validate_targets(view, method, p):
                     return False
                 ra2_delegation.preflight(request, view)
+                ra2_attention.check_members(request,view)
+                if request["method"] == "garrison":
+                    # The native command is an attack. Revalidate the neutral
+                    # building and the actual roster again at the final read.
+                    ra2_attention.recheck_entry(v,view,p["units"],p["target"])
+                    roster=ra2_attention.checked_roster(view,p["units"],p["target"])
                 approved_frame = current.tick
                 return True
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -886,7 +899,11 @@ class Ra2:
         try:
             if method == "player-order":
                 result = self._write(origin.session, method, p, remaining_ms, review=review)
-            elif method == "order-group" and (request.get("delegated") or {}).get("via") == "qwen-mission":
+            elif method == "order-group" and (
+                "delegated" in request or "membersFrom" in request or request["method"]=="garrison"
+            ):
+                # Both fixed and scoped grants may expire on the native client's
+                # last observation, between two ticks of our independent sampler.
                 result = self._write(origin.session, method, p, remaining_ms, review=review_scope)
             else:
                 result = self._write(origin.session, method, p, remaining_ms)

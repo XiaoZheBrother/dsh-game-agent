@@ -4,7 +4,7 @@
 
 [五角色协作](docs/agent-guide.md#五角色协作) · [游戏适配器](adapters/ra2/README.md) · [配置与控制台](docs/agent-guide.md) · [文档索引](llms.txt) · [授权与致谢](NOTICE.md)
 
-**想试多 Agent 模式？** 使用 `main` 源码和 `--crew`。前线和基地分别下令，由同一个执行器检查并提交。侦察、参谋和解说可以同时工作。[旧安装包 v0.1.0-alpha.5](https://github.com/XiaoZheBrother/dsh-game-agent/releases/tag/v0.1.0-alpha.5) 不含这一模式。
+[下载 v0.1.0-alpha.6](https://github.com/XiaoZheBrother/dsh-game-agent/releases/tag/v0.1.0-alpha.6) 后，用 `--crew` 开启五角色协作，加 `--event-driven` 让角色在局势变化时再思考。重玩战役时可以回查上次走过的路线和实际结果。本地副手默认不接管操作。
 
 ![此前实测的尤里的复仇战场](docs/screenshots/ra2-match.jpg)
 
@@ -12,11 +12,11 @@
 
 ## 先启动一局
 
-1. 准备 DeepSeek Harness（DSH）、Node.js 22.19+、Python 3.11+。下载[配套直播工作室](https://github.com/XiaoZheBrother/dsh-live-studio/releases/tag/v0.2.0-alpha.5)，在本仓库源码目录运行 `npm pack`。把下面第二行的路径换成刚生成的包，两个插件装到同一个 `DSH_HOME` 和 profile，装好[直播插件的 Python 依赖](https://github.com/XiaoZheBrother/dsh-live-studio#本地安装与配置)。
+1. 准备 DeepSeek Harness（DSH）、Node.js 22.19+、Python 3.11+。下载[配套直播工作室](https://github.com/XiaoZheBrother/dsh-live-studio/releases/tag/v0.2.0-alpha.6)和[游戏插件](https://github.com/XiaoZheBrother/dsh-game-agent/releases/tag/v0.1.0-alpha.6)，把文件路径换成实际下载位置。两个插件装到同一个 `DSH_HOME` 和 profile，装好[直播插件的 Python 依赖](https://github.com/XiaoZheBrother/dsh-live-studio#本地安装与配置)。
 
    ```powershell
-   dsh plugin --profile web add "C:/Downloads/dsh-live-studio-0.2.0-alpha.5.tgz"
-   dsh plugin --profile web add "<本地生成的游戏插件 tgz 绝对路径>"
+   dsh plugin --profile web add "C:/Downloads/dsh-live-studio-0.2.0-alpha.6.tgz"
+   dsh plugin --profile web add "C:/Downloads/dsh-game-agent-0.1.0-alpha.6.tgz"
    ```
 
 2. 按[适配器说明](adapters/ra2/README.md)构建网页客户端并导入自己的游戏资源。`gameSkill` 指向含 `scripts/ra2ctl.mts` 和 `node_modules/tsx` 的目录。

@@ -97,6 +97,9 @@ class EntryTests(unittest.TestCase):
         custom = ra2_campaign.options(self.args + ["--brief", "x", "--model", "my-actor"])
         self.assertFalse(custom.crew)
         self.assertEqual(custom.model, "my-actor")
+        from_profile = ra2_campaign.options(self.args + ["--brief", "mission", "--event-driven"])
+        self.assertTrue(from_profile.event_driven and from_profile.crew)
+        self.assertEqual(ra2_campaign.crew_routing(from_profile), TEAM)
 
     def test_no_mixing_old_modules_digests_or_session_modes(self):
         with patch.dict(sys.modules, {"ra2_crew": SimpleNamespace(__file__=str(self.root / "ra2_crew.py"))}):
