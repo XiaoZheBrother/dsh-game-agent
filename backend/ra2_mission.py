@@ -3,14 +3,17 @@
 from ra2_attention import entities, distance
 from ra2_travel import cell
 from game_task_rules import AmbiguousScope
+from game_mandate import EVENT
 
 TRAVEL = frozenset({"move", "attack-move"})
 RANGED = TRAVEL | {"attack"}
 HELP = (
-    "scope:{units,actions,radius?,mode?}。units 为明确的己方机动单位ID字符串数组，"
+    "scope:{units,actions,radius?,mode?,targetTypes?}。units 为明确的己方机动单位ID字符串数组，"
     "actions 为允许的动作名数组，均从上述可用范围选。默认全组，mode:affected 只允许命中事件的对应成员单独行动。"
     "有移动或攻击须给正整数 radius，所选目的地或当前可见敌人的格距不得超出任一执行者的该半径。"
-    "半径约束每次点选，不保证游戏寻路或追击范围。"
+    "mode:available 可只用名单内当前可见可控的成员，攻击时按各目标取范围内成员。失去控制的成员永不补回。"
+    "targetTypes 是可选的攻击目标类型白名单。opportunity 限含 attack 的 group 或 available，"
+    "只认当前能确认的可见敌人。半径约束每次点选，不保证游戏寻路或追击范围。"
 )
 
 
@@ -24,7 +27,7 @@ def _distinct(v):
 
 
 def groups(scope, rule, allowed):
-    if scope.keys() - {"units", "actions", "radius", "mode"}:
+    if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes"}:
         raise ValueError("unknown scope field")
     units, actions = scope.get("units"), scope.get("actions")
     if not _distinct(units) or len(units) > 64:
@@ -37,7 +40,11 @@ def groups(scope, rule, allowed):
     elif "radius" in scope:
         raise ValueError("radius does not constrain an unpositioned action")
     mode = scope.get("mode", "group")
-    if mode == "group":
+    if "targetTypes" in scope and ("attack" not in actions or not _distinct(scope["targetTypes"])):
+        raise ValueError("targetTypes requires attack and distinct target types")
+    if rule.get("event") == EVENT and ("attack" not in actions or mode not in ("group","available")):
+        raise ValueError("opportunity requires attack and group or available")
+    if mode in ("group","available"):
         return [scope]
     if mode != "affected" or "event" not in rule:
         raise ValueError("affected requires an event, otherwise choose group")
@@ -68,10 +75,35 @@ def _visible_enemy(target, group, limit):
     )
 
 
+def choices(scope, view):
+    """Map targets to *currently* eligible actors, without ranking tactics."""
+    units = scope["units"]
+    origins = dict(zip(units, _points(scope, view)))
+    allowed = scope.get("targetTypes")
+    seen = entities(view, "entities")
+    mine = entities(view, "owned")
+    result = {}
+    for uid, target in seen.items():
+        if (uid in mine or type(target.get("owner")) is not int
+                or target["owner"] == view["player"] or target.get("health",1) <= 0
+                or (allowed and target.get("type") not in allowed)
+                or not _visible_enemy(target, (), scope["radius"])):
+            continue
+        nearby = tuple(k for k, pos in origins.items() if distance(pos, target["cell"]) <= scope["radius"])
+        if nearby and (len(nearby) == len(units) or scope.get("mode") == "available"):
+            result[uid] = nearby
+    return result
+
+
 def contains(scope, command, event, view):
     """Check the concrete command again, including a moving target, on every fresh observation."""
     params = command["params"]
     action = params.get("action")
+    if scope.get("mode") == "available":
+        units = params.get("units")
+        if not _distinct(units) or not set(units).issubset(scope["units"]):
+            return False
+        scope = dict(scope, units=units)
     if (
         command["method"] != "order-group"
         or not _eligible(scope, event)
@@ -86,13 +118,16 @@ def contains(scope, command, event, view):
                 scope, cell(params["cell"]), _points(scope, view)
             )
         if action == "attack":
-            return params.keys() == keys | {"target"} and bool(
-                _visible_enemy(
-                    entities(view, "entities")[params["target"]],
-                    _points(scope, view),
-                    scope["radius"],
-                )
-            )
+            if params.keys() != keys | {"target"}:
+                return False
+            target = params["target"]
+            seen = entities(view, "entities")[target]
+            return ((event.get("kind") != EVENT or target in event["ids"])
+                    and target not in entities(view, "owned")
+                    and type(seen.get("owner")) is int and seen["owner"] != view["player"]
+                    and seen.get("health",1)>0
+                    and ("targetTypes" not in scope or seen.get("type") in scope["targetTypes"])
+                    and _visible_enemy(seen, _points(scope, view), scope["radius"]))
         return params.keys() == keys
     except (TypeError, KeyError, ValueError):
         return False
@@ -154,15 +189,14 @@ def proposals(scope, event, sample, before, maximum):
         base = dict(action=action, units=list(units))
         if action == "attack":
             seen = entities(sample.world, "entities")
+            actors = choices(scope, sample.world)
+            origins = dict(zip(units, points))
             near = [
-                (max(distance(u["cell"], p) for p in points), k)
-                for k, u in seen.items()
-                if u.get("owner") != sample.world["player"]
-                and k not in units
-                and _visible_enemy(u, points, scope["radius"])
-                and u.get("health", 1) > 0
+                (max(distance(seen[k]["cell"], origins[i]) for i in group), k)
+                for k, group in actors.items()
+                if event.get("kind") != EVENT or k in event["ids"]
             ]
-            options[action] = [dict(base, target=i) for _, i in sorted(near)[:maximum]]
+            options[action] = [dict(base, target=i, units=list(actors[i])) for _, i in sorted(near)[:maximum]]
         elif action in TRAVEL:
             options[action] = [
                 dict(base, cell=p) for p in _directions(scope, points, before, maximum)

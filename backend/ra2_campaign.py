@@ -30,6 +30,8 @@ from game_session_log import (
     summarize,
 )
 from ra2_travel import EVENTS, TRAVEL_TOOLS, expand_steps, subjects
+from game_operations import EVENTS as CAPACITY_EVENTS
+from ra2_operations import public_line
 from ra2_viewer import collect as collect_viewer_trials
 from ra2_viewer import review_by_owner
 from viewer_learning import ViewerLearning
@@ -135,7 +137,8 @@ class CampaignTools:
     continuations = staticmethod(ra2_attention.continuations)
     camera_follow_step = True
     expand_steps = staticmethod(expand_steps)
-    supported_events = EVENTS
+    supported_events = EVENTS | CAPACITY_EVENTS
+    operation_facts = staticmethod(public_line)
     interrupts = frozenset({"damage", "contact", "production-ready", "hud", "roster-left"})
     continuous_signals = frozenset({"damage"})
     live_signals = frozenset({"hud", "support-change"})

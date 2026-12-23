@@ -115,6 +115,10 @@ class Watch:
             return bool(job and job.request.get("react"))
         if explicit and kind in explicit:
             return True
+        if self.primary and kind == "contact":
+            local = getattr(self.rt, "delegation", None)
+            if local and local.covers(role.name, event):
+                return False
         route = getattr(self.loop.tools, "attention_route", None)
         if route:
             return route(role, event, sample, bool(explicit))
@@ -137,6 +141,8 @@ class Watch:
                 "joined",
                 "arrived",
                 "support-change",
+                "capacity-open",
+                "capacity-loss",
                 "damage",
                 "contact",
                 "roster-left",

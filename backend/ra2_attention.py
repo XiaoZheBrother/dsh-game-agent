@@ -17,7 +17,7 @@ def entities(view, key):
 def route(role, event, sample, restricted):
     kind = event["kind"]
     if role.name == "base":
-        if kind in ("production-ready", "support-change", "joined"):
+        if kind in ("production-ready", "support-change", "joined", "capacity-open", "capacity-loss"):
             return True
         if kind in ("damage", "roster-left"):
             return "building" in event.get("kinds", [])

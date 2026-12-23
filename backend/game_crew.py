@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from game_admission import Admission, parse_pacing
 import game_attention
+import game_operations
 import game_cooperation
 from game_contingency import StrategyWatch
 from game_loop import CONTINUATION_TOOLS, Loop, SceneSignals, fatal_turn
@@ -365,6 +366,10 @@ class MemberLoop(Loop):
     def prepare_packet(self, packet, sample, *, supplement=False):
         packet["team"] = self.board.view(sample, self.role.name)
         packet["role"] = self.role.name
+        if self.rt.operations and self.role.controls:
+            with self.rt.cv:
+                if desk := self.rt.operations.read(sample):
+                    packet["operations"] = desk
         if self.board.delegation and self.role.name == self.board.roles.primary:
             control = self.board.delegation.view()
             # Keep current speed and authority visible. Do not repeatedly inject a completed
@@ -417,6 +422,10 @@ class MemberLoop(Loop):
         packet.update(progress=progress, outcomes=outcomes, outstanding=outstanding, waitingForObservation=waiting)
         return self.prepare_packet(packet, sample, supplement=True)
 
+    def covered_signal(self, event):
+        local = self.board.delegation
+        return local is not None and local.covers(self.role.name, event)
+
     def _attention(self, sample, *, standalone=False):
         """Keep live facts independent of suggestions; attach each opinion once per turn."""
         detail = dict(self.board.sidecar.current(sample) or {})
@@ -426,6 +435,9 @@ class MemberLoop(Loop):
         fresh = []
         for idea in candidates:
             if not idea or idea["id"] in self.shown_advice:
+                continue
+            if standalone and not idea.get("urgent") and self.covered_signal({
+                    "kind":idea.get("signal"), "ids":[idea.get("subject")], "tick":idea.get("sourceFrame",-1)}):
                 continue
             # A nonurgent vote for no change can accompany the next observation.
             # Do not interrupt an in-flight answer solely to repeat its order.
@@ -686,6 +698,12 @@ def assemble(
     """Bind any adapter's roles to the common Loop and Runtime interfaces."""
     board = Board(rt, roles, root, log, lifetime)
     board.sidecar = sidecar
+    if event_driven and callable(getattr(tools, "operation_facts", None)):
+        with rt.cv:
+            rt.operations = game_operations.Operations(tools.operation_facts)
+            rt.operations.observe(rt.latest)
+        if advisor is not None and hasattr(advisor, "context"):
+            advisor.context += game_operations.BRIEF
     if local_control is not None:
         if not event_driven:
             raise ValueError("Local control requires event-driven observation")
@@ -779,6 +797,8 @@ def assemble(
             loop.intro += "\n" + game_attention.PROTOCOL
             if role.controls:
                 loop.intro += "\n" + game_attention.CONTROL + getattr(tools, "branch_help", "")
+                if rt.operations:
+                    loop.intro += game_operations.BRIEF
             if local_control and role.name == roles.primary:
                 loop.intro += "\n" + local_control.instructions
             if advisor is not None and role.name == roles.primary:

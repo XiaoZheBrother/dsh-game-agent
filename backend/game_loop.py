@@ -452,6 +452,7 @@ class Loop:
         )
         # Coalesce repeated hits on the same subject, not a new kind or subject.
         fast = set(fast) - kinds
+        covered = getattr(self, "covered_signal", None)
         sent = set()
         step = self.step
         self.additional_events = set()
@@ -469,7 +470,7 @@ class Loop:
             )
             urgent = []
             for event in self.rt.events[cursor:stop] if fast else ():
-                if event["kind"] in fast:
+                if event["kind"] in fast and not (covered and covered(event)):
                     keys = {(event["kind"], str(uid)) for uid in event.get("ids") or (None,)}
                     if keys - sent:
                         urgent.append(event)

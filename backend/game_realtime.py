@@ -159,6 +159,7 @@ class Runtime:
         self.last_change = {}
         self.delegation = None
         self.strategy_watch = None
+        self.operations = None
 
     def priority_input(self, data):
         with self.cv:
@@ -211,6 +212,9 @@ class Runtime:
                 self.emit(tick=sample.tick, **signal)
             if self.delegation and not sample.world.get("terminal"):
                 self.delegation.observe(sample, self.events[start:])
+            if self.operations:
+                for signal in self.operations.observe(sample):
+                    self.emit(tick=sample.tick, **signal)
             self.progress.observe(sample, self.emit)
             if self.strategy_watch:
                 self.strategy_watch.observe(sample)

@@ -17,6 +17,7 @@ from time import time
 import game_conditions
 import game_cooperation
 import game_dispatch
+import game_mandate
 import game_task_rules
 
 HELP = """本局多一种可选工具。你仍是操作负责人，本地 Qwen 默认只建议。你可以自主授予、收回有限操作权，或一直不授。只有你在答复顶层明确提交 delegate 或 tasks 才能登记。delegate 是数组，可与 steps 一起提交。每项都写 id(自取短名)、when、durationMs(从登记起的有效毫秒)、uses(最多提交几次)、options(允许的动作列表)，可加 intent 表达判断意图。when 用 event 和可选 subject，或用 test(由不成立变为成立，登记时已成立也算)，也可同时指定事件与 test。每次匹配，本地可选其中一个提交、放弃或交回。与受托操作冲突的新直令优先，直令之间仍按原队列调度。localControl 显示仍有效的范围和近期结果。顶层 revoke:[授权名] 收回，["*"] 全收回；同名重授替代旧授权。撤回影响尚未提交的操作。仅限本局，恢复连接后不自动恢复授权。"""
@@ -59,6 +60,7 @@ class Permit:
     inquiry: Inquiry | None = None
     via: str = "qwen"
     lesson_source: str | None = None
+    monitor: game_mandate.Monitor | None = None
 
     @property
     def name(self):
@@ -93,6 +95,8 @@ class Delegation:
         self.has_scope = all(callable(getattr(adapter, k, None))
                              for k in ("bind_scope", "expand_scope", "within_scope"))
         menu = game_task_rules.menu(adapter.scope_help if self.has_scope else None)
+        if self.has_scope and callable(getattr(adapter, "opportunities", None)):
+            menu += game_mandate.GUIDE
         self.instructions = (self.cooperation.intro() + "\n" + HELP + menu
                              + game_task_rules.GUIDE + "\n" + adapter.help)
         self.checks = game_task_rules.Checks()
@@ -137,6 +141,10 @@ class Delegation:
             self.worker.join(5)
 
     def _log(self, p, status, *, notice=False, **fields):
+        if p.monitor and status in {"ignored", "failed", "ambiguous", "unavailable", "covered",
+                                   "until", "expired", "exhausted", "lost-control"}:
+            p.monitor.handled = frozenset()
+            notice = status not in {"ignored","failed"} or self.active.get(p.name) is p
         row = dict(
             id=p.name,
             via=p.via,
@@ -160,17 +168,35 @@ class Delegation:
             if source := self.keys.get(item["id"]):
                 item["localDecision"] = dict(source)
 
+    def covers(self, role, event):
+        """Only defer default, completely covered contacts, never damage or explicit watches."""
+        if event.get("kind") != "contact":
+            return False
+        ids = set(map(str, event.get("ids", ())))
+        with self.rt.cv:
+            return any(p.owner == role and p.monitor and p.deadline > self.rt.clock()
+                       and event.get("tick", -1) >= p.admitted and p.monitor.covers(ids)
+                       for p in self.active.values())
+
+    def _display_spec(self, p):
+        result = deepcopy(p.spec)
+        if p.via == "qwen-mission" and hasattr(self.adapter, "remaining_scope"):
+            result["scope"] = self.adapter.remaining_scope(result["scope"], p.bindings, p.dropped)
+        return result
+
     def view(self):
         with self.rt.cv:
             now = self.rt.clock()
             active = [
                 dict(
-                    deepcopy(p.spec),
+                    self._display_spec(p),
                     via=p.via,
                     grantStep=p.step,
                     leftMs=int((p.deadline - now) * 1000),
                     leftUses=p.remaining,
                     disabledOptions=sorted(i + 1 for i in p.dropped),
+                    **({"covered": sorted(p.monitor.handled),
+                        "eligibleNow":deepcopy(p.monitor.current)} if p.monitor else {}),
                 )
                 for p in self.active.values()
                 if p.deadline > now and p.remaining
@@ -198,10 +224,13 @@ class Delegation:
         if not isinstance(spec.get("intent", ""), str):
             raise ValueError("invalid delegation intent")
         rule = spec.get("when")
-        if not isinstance(rule, dict) or not rule or rule.keys() - {"event", "subject", "subjects", "test"}:
+        if not isinstance(rule, dict) or not rule:
             raise ValueError("delegate.when requires a public event or test")
-        game_conditions.validate_rule(rule, self.rt.driver)
-        if "event" in rule and rule["event"] not in self.adapter.events:
+        monitor = game_mandate.Monitor.from_rule(rule, mission, self.adapter)
+        if not monitor and rule.keys() - {"event", "subject", "subjects", "test"}:
+            raise ValueError("unknown trigger field")
+        game_conditions.validate_rule({k:v for k,v in rule.items() if k!="exceptionsOnly"}, self.rt.driver)
+        if not monitor and "event" in rule and rule["event"] not in self.adapter.events:
             raise ValueError("unsupported local event")
         if mission:
             if not isinstance(spec.get("scope"), dict) or not spec["scope"]:
@@ -222,6 +251,7 @@ class Delegation:
             len(self.rt.events),
             bindings,
             admitted=self.rt.latest.tick,
+            monitor=monitor,
         )
 
     def update(self, role, answer, origin, step, cursor):
@@ -300,6 +330,15 @@ class Delegation:
 
     def _narrow(self, p, sample):
         """Observations can only remove bindings and in-flight choices; never restore."""
+        reduce = getattr(self.adapter, "narrow_scope", None)
+        if p.via == "qwen-mission" and reduce:
+            for n, old in enumerate(p.bindings):
+                if n in p.dropped:
+                    continue
+                reduced, removed = reduce(old, sample)
+                if removed:
+                    p.bindings[n] = reduced
+                    self._log(p, "scope-reduced", option=n+1, removed=removed, notice=True)
         lost = [n for n, b in enumerate(p.bindings)
                 if n not in p.dropped and not self.adapter.owned(b, sample)]
         p.dropped.update(lost)
@@ -385,7 +424,15 @@ class Delegation:
                 level = self._condition(p, sample)
                 rising, p.level = level and not p.level, level
                 rule = p.spec["when"]
-                if "event" in rule:
+                if p.monitor:
+                    eligible = {}
+                    if level:
+                        for i, b in enumerate(p.bindings):
+                            if i not in p.dropped:
+                                eligible.update(self.adapter.opportunities(b, sample))
+                    match = p.monitor.advance(eligible, sample, p.busy)
+                    matches = [match] if match else []
+                elif "event" in rule:
                     # The actor chose raw events, not a debounced notification.
                     matches = list(_events(events, rule))
                 else:
@@ -452,6 +499,8 @@ class Delegation:
             before=before,
         )
         p.inquiry = q
+        if p.monitor:
+            p.monitor.handled = frozenset(self.adapter.covered(q)) if hasattr(self.adapter, "covered") else frozenset()
         self._log(p, "offered", question=q.serial, event=event)
         if p.via == "direct-task":
             try:
@@ -467,6 +516,24 @@ class Delegation:
             return
         self.pending.append(q)
         self.rt.cv.notify_all()
+
+    def _last_orders(self, inquiry):
+        """Supply receipt facts as of this observation, not a guess about current intent."""
+        describe = getattr(self.adapter, "brief_order", None)
+        rows = {}
+        if not describe:
+            return []
+        for claim in sorted(inquiry.changes):
+            job = self.rt.last_change.get(claim)
+            if (not job or job.completed_cursor > inquiry.cursor
+                    or job.completed_tick > inquiry.sample.tick or job.origin.session != inquiry.sample.session
+                    or job.receipt.get("status") not in ("submitted", "confirmed")):
+                continue
+            detail = describe(claim, job)
+            if detail:
+                actor, order = detail
+                rows.setdefault(job.key, {"actors":[],"order":order})["actors"].append(actor)
+        return list(rows.values())[-6:]
 
     def _stale(self, q):
         p, rt = q.permit, self.rt
@@ -528,6 +595,12 @@ class Delegation:
         if hasattr(selected, "audit"):
             extra["ballot"] = selected.audit
             selected = str(selected)
+        # A handback only takes rights away. It survives a changed battlefield
+        # or a late ballot, but cannot affect a replacement with the same ID.
+        if selected == "Y" and p.monitor and self.active.get(p.name) is p and p.inquiry is q:
+            self._log(p, "returned", notice=True, **extra)
+            self._drop(p, "handed-back")
+            return
         if reason := self._stale(q):
             self._log(p, "ignored", reason=reason, **extra)
             return
@@ -589,6 +662,8 @@ class Delegation:
         p = self.active.get(source["id"])
         if p and p.key == job.key:
             self.checks.arm(self, p, job, source)
+            if p.monitor and job.receipt.get("status") not in {"submitted","confirmed"}:
+                p.monitor.handled = frozenset()
             p.key = None
             p.busy = False
             p.inquiry = None
@@ -627,14 +702,18 @@ class Delegation:
                               reason="reserved-by-controller",
                               by=[j.key for j in fixed if j.plan.replaces.intersection(q.changes)])
                     return
+                previous = self._last_orders(q) if p.via == "qwen-mission" else []
+                scope = self._display_spec(p)["scope"] if p.via == "qwen-mission" else None
             packet = dict(
                 intent=p.spec.get("intent", ""),
                 event={k: q.event[k] for k in ("kind", "ids", "tick") if k in q.event},
                 options={k: deepcopy(cmd["params"]) for k, (_, cmd, _) in q.commands.items()},
             )
             packet["observation"] = self.adapter.project(q.sample, packet)
+            if previous:
+                packet["lastOrders"] = previous
             if p.via == "qwen-mission":
-                packet["scope"] = deepcopy(p.spec["scope"])
+                packet["scope"] = scope
             if q.before and hasattr(self.adapter, "change"):
                 delta = self.adapter.change(q.before, q.sample, packet)
                 if delta:

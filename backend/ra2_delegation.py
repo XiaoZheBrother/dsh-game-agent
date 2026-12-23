@@ -2,8 +2,9 @@
 
 from copy import deepcopy
 import ra2_mission
+import game_mandate
 from game_control import Subject
-from ra2_attention import entities
+from ra2_attention import entities, Priorities
 from ra2_travel import cell
 
 VERBS = {"move", "attack-move", "attack", "scatter", "stop", "guard", "deploy"}
@@ -34,6 +35,8 @@ def present(packet):
     if not targets.issubset(view["visible"]):
         raise ValueError("missing target")
     facts = dict(触发=event["kind"], 我方=mine, 周围=visible)
+    if packet.get("lastOrders"):
+        facts["最近提交过的命令_未必仍有效"] = packet["lastOrders"]
     if "scope" in packet:
         facts["本次范围"] = {k: v for k, v in packet["scope"].items() if k != "units"}
         if "radius" in packet["scope"]:
@@ -115,21 +118,84 @@ class Field:
         return bindings
 
     @staticmethod
-    def expand_scope(binding, event, sample, before):
+    def remaining_scope(scope, bindings, dropped):
+        return dict(scope, units=[i for n,(_,bound) in enumerate(bindings) if n not in dropped for i in bound])
+
+    @staticmethod
+    def narrow_scope(binding, sample):
+        """Forget any departed ID permanently. Hidden and still owned is not lost."""
         scope, bound = binding
+        if scope.get("mode") != "available":
+            return binding, []
+        mine = entities(sample.world, "owned")
+        keep, removed = {}, []
+        for uid, identity in bound.items():
+            try:
+                if vars(_alive(mine, uid)) == identity and identity["owner"] == sample.world["player"]:
+                    keep[uid] = identity
+                    continue
+            except (KeyError, TypeError, ValueError):
+                pass
+            removed.append(uid)
+        return (dict(scope, units=list(keep)), keep), removed
+
+    @staticmethod
+    def _visible(binding, sample):
+        scope, bound = binding
+        if scope.get("mode") == "available":
+            seen = entities(sample.world, "entities")
+            visible = []
+            for uid in scope["units"]:
+                try:
+                    if vars(_alive(seen,uid)) == bound[uid]:
+                        visible.append(uid)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            scope = dict(scope,units=visible)
+            bound = {i:bound[i] for i in visible}
         try:
-            if identities(sample.world, scope, require_visible=True) != bound:
-                return
+            if scope["units"] and identities(sample.world, scope, require_visible=True) == bound:
+                return scope
         except (KeyError, TypeError, ValueError):
+            pass
+
+    @classmethod
+    def opportunities(cls, binding, sample):
+        scope = cls._visible(binding, sample)
+        return ra2_mission.choices(scope, sample.world) if scope else {}
+
+    @staticmethod
+    def covered(inquiry):
+        return [cmd["params"]["target"] for _,cmd,_ in inquiry.commands.values() if "target" in cmd["params"]]
+
+    @staticmethod
+    def brief_order(claim, job):
+        kind,_,uid = claim.partition(":")
+        if kind != "entity":
+            return None
+        params = job.request.get("params", {})
+        if uid != params.get("unit") and uid not in (params.get("units") or ()):
+            return None
+        detail = Priorities.describe_order(job.request, job.completed_tick, job.key,job.receipt["status"])
+        if detail:
+            return uid,detail
+
+    @classmethod
+    def expand_scope(cls, binding, event, sample, before):
+        scope = cls._visible(binding, sample)
+        if not scope:
             return
         for params in ra2_mission.proposals(scope, event, sample, before, 16):
             ident = identities(sample.world, params, require_visible=True)
             yield dict(method="order-group", params=params, boundMembers=ident)
 
-    @staticmethod
-    def within_scope(binding, command, event, sample):
+    @classmethod
+    def within_scope(cls, binding, command, event, sample):
         scope, bound = binding
-        return (all(command["boundMembers"].get(i) == m for i, m in bound.items())
+        if (event.get("kind")==game_mandate.EVENT and command["params"].get("action")!="attack"
+                and not set(cls.opportunities(binding, sample)).intersection(event["ids"])):
+            return False
+        return (all(i in bound and command["boundMembers"].get(i) == bound[i] for i in command["params"]["units"])
                 and ra2_mission.contains(scope, command, event, sample.world))
 
     events = frozenset(
@@ -149,7 +215,7 @@ class Field:
             + ",".join(sorted(self.actions))
             + "。move、attack-move 另写 cell:{x,y}；attack 另写可见目标 target ID，"
             "或仅在 contact 触发时写 targetOwner 数字限定新出现对象的所有者。其余动作不加参数。"
-            "登记与执行都核对身份；提交时全组须在视野内。不代选、不拆组、不代移镜。事件范围 "
+            "登记与执行都核对身份；执行者须在视野内。只有 scope.mode=available 明确允许可用子集。不代移镜。事件范围 "
             + ",".join(sorted(self.events))
             + "。"
         )
@@ -191,7 +257,7 @@ class Field:
     def owned(binding, sample):
         cmd, scope = binding
         try:
-            return scope == identities(sample.world, cmd, require_visible=False)
+            return bool(cmd["units"]) and scope == identities(sample.world, cmd, require_visible=False)
         except (TypeError, ValueError, KeyError):
             return False
 
