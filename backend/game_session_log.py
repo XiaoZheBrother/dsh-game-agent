@@ -86,6 +86,13 @@ class SessionLog:
         self.prev = current
         self.count += 1
 
+    def seal_samples(self):
+        """After the last observer stops, commit even a short gzip tail before in-process replay."""
+        self.drain()
+        self.raw.close()
+        if self.failure:
+            raise RuntimeError("Evidence archive incomplete") from self.failure
+
     def close(self):
         self.deferred.put(None)
         self.worker.join()

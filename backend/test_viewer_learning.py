@@ -417,6 +417,7 @@ class ViewerTests(unittest.TestCase):
 
     def test_actual_evidence_revision_staleness_and_retirement(self):
         b = self.start(game="maze")
+        self.assertNotIn("lastTrial", b.context()[0])
         stale = self.start("b")
         self.trial(b)
         self.trial(stale)
@@ -438,6 +439,11 @@ class ViewerTests(unittest.TestCase):
         )
         third = self.start("c")
         self.assertIn("重新验证", third.context()[0]["status"])
+        self.assertEqual(
+            third.context()[0]["lastTrial"],
+            {"status": "上次执行已核实", "session": "b", "actions": ["3.1"], "review": "门的状态已经改变"},
+        )
+        self.assertEqual(third.lookup()["viewerReports"], third.context())
         self.assertEqual(third.context()[0]["source"], self.origin)
         self.trial(third)
         self.assertTrue(self.proposal(third, verdict="retire")[0]["applied"])

@@ -251,7 +251,7 @@ def read_lessons(game, *, home=None, cues=(), limit=5):
 
 def _public(item, key):
     card = item["card"]
-    return {
+    result = {
         "key": key,
         "status": VERDICTS[item["verdict"]],
         "claim": card["claim"],
@@ -260,6 +260,17 @@ def _public(item, key):
         "source": card["origin"]["source"],
         "instruction": False,
     }
+    # A revision can be untested while the previous version has verified executions.
+    # Keep that distinction on both the next opening card and an on-demand lookup.
+    evidence = card.get("evidence")
+    if item["verdict"] in ("keep", "revise") and evidence:
+        result["lastTrial"] = {
+            "status": "上次执行已核实",
+            "session": evidence["session"],
+            "actions": [v["action"] for v in evidence["actions"]],
+            "review": card["lastReview"],
+        }
+    return result
 
 
 class ViewerLearning:
@@ -412,7 +423,8 @@ class ViewerLearning:
         keys = dict.fromkeys(t["key"] for t in trials)
         return (
             "\n以下是本局主动试过的观众建议及其可复查的回执。只依据直接结果判断，"
-            "时间相邻、整体输赢或下令成功不能证明因果，证据不足可不评。可在本次复盘 JSON 增加 "
+            "时间相邻、整体输赢或下令成功不能证明因果。到达记录只证明所列成员到达指定范围，"
+            "不证明后续效果或同条建议的其他做法；理由中区分已观察和未验证的部分。证据不足可不评。可在本次复盘 JSON 增加 "
             "lessonReviews 数组，每项 key、actions（相关动作编号字符串列表）、reason（可公开的证据简述）、"
             "verdict（keep 限于本次证据、revise 重新待验证、retire 停用）。revise 还需 claim、when、expect、tags。"
             + _json({"tips": [_public(self.items[k], k) for k in keys], "trials": trials})

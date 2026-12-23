@@ -1,6 +1,8 @@
 import json
+import queue
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -530,6 +532,28 @@ class RealtimeTests(unittest.TestCase):
                 [row[0]["frame"] for row in read_samples(archive, on_truncated=missed.append)], [2]
             )
             self.assertEqual(missed, [archive, archive])
+
+    def test_partial_poll_timeout_does_not_end_owner_review(self):
+        actor = MatchActor.__new__(MatchActor)
+        actor.cancel, actor.events = threading.Event(), queue.Queue()
+        actor._updates, actor._turn_id = lambda: None, "turn"
+        actor._answers, actor._steer_id = set(), None
+        # Exercise the installed transport, which wraps queue.Empty as TimeoutError.
+        message = {"method": "review-ready"}
+        timer = threading.Timer(.25, lambda: actor.events.put(message))
+        timer.start()
+        try:
+            self.assertEqual(actor._next_event(time.monotonic() + 3), message)
+        finally:
+            timer.join()
+        with self.assertRaises(queue.Empty):
+            actor._next_event(time.monotonic() + .03)
+        actor.events.put(None)
+        with self.assertRaisesRegex(RuntimeError, "disconnect"):
+            actor._next_event(time.monotonic() + 1)
+        actor.cancel.set()
+        with self.assertRaisesRegex(RuntimeError, "closing"):
+            actor._next_event(time.monotonic() + 1)
 
     def test_thread_scope(self):
         a = MatchActor.__new__(MatchActor)

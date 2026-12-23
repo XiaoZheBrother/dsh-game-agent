@@ -1,9 +1,13 @@
 """Bind reviewed campaign lessons to actual session/action IDs; observation never sends a command."""
 
 from copy import copy
+from math import inf
 
+from game_campaign_evidence import xy
 from game_loop import parse_choice
-from game_session_log import past_actions, read_stream
+from game_progress import Trip, observed_arrivals
+from game_session_log import past_actions, read_samples, read_stream
+from ra2_travel import distance_to, travel
 
 
 def review_by_owner(book, crew, last, trace):
@@ -111,7 +115,94 @@ def _placement(params, result, queued):
             }
 
 
-def _arrival(params, values, item):
+def _owned_cells(world, ids):
+    owned = world.get("owned") or {}
+    points = {}
+    for uid in ids:
+        unit = owned.get(uid) or {}
+        pos = xy(unit)
+        if (
+            str(unit.get("id")) != uid
+            or not pos
+            or unit.get("relation", "self") != "self"
+            or unit.get("owner", world.get("player")) != world.get("player")
+            or unit.get("health", 1) <= 0
+        ):
+            return None
+        points[uid] = pos
+    return points
+
+
+def _travel_proofs(root, session, actions, outcomes, accepted):
+    """Use the same receipt binding, replacement rule and radii as campaign playback."""
+    requested = {
+        a["id"]: a for a in actions
+        if a["request"].get("method") in ("order-group", "act") and travel(a["request"])[1]
+    }
+    if not requested:
+        return {}
+    events = read_stream(root, "events")
+    tracked = {
+        e["key"] for e in events
+        if e.get("kind") in ("arrived", "progress-changed") and e.get("key") in requested
+    }
+    path = root / "observations.jsonl.gz"
+    archived = path.is_file()
+    if archived and not tracked:
+        return {}
+    # The campaign receipt verifier itself shares _accepted and _placement with this adapter.
+    from ra2_campaign_receipts import accepted_orders
+
+    orders, _ = accepted_orders(root, session)
+    # Timings here are dispatch close times. Include overlaps from the first actual send,
+    # even if a group order is only partially executed or is still settling at arrival.
+    sends = {}
+    for row in read_stream(root, "native"):
+        if row.get("phase") != "send":
+            continue
+        ident = row["params"].get("commandId")
+        if ident in accepted and accepted[ident].get("action") != "camera":
+            sends[ident] = row["at"]
+    next_order, trips = {}, {}
+    for at, key, action, frame, ids, *_ in reversed(orders):
+        if action == "camera":
+            continue
+        if key in requested:
+            _, move = travel(requested[key]["request"])
+            if type(move.tolerance) is int and move.tolerance >= 0 and set(move.members) == set(ids):
+                superseding = [next_order.get(uid, (inf, inf)) for uid in ids]
+                for ident, sent in sends.items():
+                    params = accepted[ident]
+                    subjects = params.get("units") or [params.get("unit")]
+                    if sent > at and set(map(str, subjects)).intersection(ids):
+                        superseding.append((sent, params["observedFrame"]))
+                trips[key] = Trip(move, frame, at, min(t for t, _ in superseding), min(f for _, f in superseding))
+        for uid in ids:
+            next_order[uid] = at, frame
+    if not archived:
+        # Legacy input-only recordings have no world stream. Accept only exact, direct
+        # evidence before a replacement, never a contradictory or uncorroborated marker.
+        found = {}
+        for key, trip in trips.items():
+            if key in tracked:
+                continue
+            item = requested[key]
+            ident = item["result"]["settled"][0]["id"]
+            if ident in accepted:
+                proof = _arrival(accepted[ident], outcomes.get(key, []), item, trip.replaced_frame)
+                if proof:
+                    found[key] = proof
+        return found
+    samples = read_samples(path, on_truncated=lambda _: None)
+    try:
+        return observed_arrivals(
+            trips, events, samples, session=session, locate=_owned_cells, distance_to=distance_to
+        )
+    finally:
+        samples.close()
+
+
+def _arrival(params, values, item, replaced_frame):
     """Only a named actor reaching its explicit destination counts. Losing sight proves nothing."""
     requested = item["request"].get("params") or {}
     dest = params.get("cell") or {}
@@ -134,6 +225,7 @@ def _arrival(params, values, item):
             or not frame
             or frame != [item["origin"], now.get("frame")]
             or now["frame"] <= params["observedFrame"]
+            or now["frame"] >= replaced_frame
             or not actors.issubset(map(str, after.get("moved", [])))
         ):
             continue
@@ -205,6 +297,7 @@ def collect(book, root, trace, *, owner_of=None):
         packet = line.get("input", {})
         for value in packet.get("outcomes") or []:
             outcomes.setdefault(value["id"], []).append((value, packet.get("now") or {}))
+    arrivals = _travel_proofs(root, book.session, actions, outcomes, accepted)
     for item in actions:
         result = item.get("result") or {}
         request = item["request"]
@@ -229,7 +322,7 @@ def collect(book, root, trace, *, owner_of=None):
             if request["method"] == "place-building":
                 observation = _placement(params, result, request.get("params", {}))
             elif request["method"] in ("order-group", "act"):
-                observation = _arrival(params, outcomes.get(step, []), item)
+                observation = arrivals.get(step)
             if observation:
                 book.observe(
                     session=book.session,

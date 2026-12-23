@@ -152,11 +152,17 @@ class MatchActor(TerraTask):
                 return super().event(deadline)
             update = self._updates() if poll else None
             if not update:
+                check_at = min(deadline, time.monotonic() + (0.10 if poll else 0.5))
                 try:
-                    return super().event(min(deadline, time.monotonic() + (0.10 if poll else 0.5)))
-                except queue.Empty:
-                    if time.monotonic() >= deadline:
+                    return super().event(check_at)
+                except (queue.Empty, TimeoutError) as exc:
+                    # TerraTask may wrap an idle queue as a timeout. A cancellation poll
+                    # is not the RPC deadline. Do not retry unrelated transport errors.
+                    now = time.monotonic()
+                    if isinstance(exc, TimeoutError) and now < check_at and not isinstance(exc.__context__, queue.Empty):
                         raise
+                    if now >= deadline:
+                        raise queue.Empty from None
                     continue
             if not getattr(self._updates, "discrete", False):
                 self._updates = None

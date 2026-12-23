@@ -738,7 +738,7 @@ def run_owned(args):
             advisor.close()
         if crew:
             crew.join()
-        trace.drain()
+        trace.seal_samples()
         if rt.fault:
             atomic(root / "待核对.json", {"at": time.time(), "error": rt.fault, "native": rt.result})
             raise RuntimeError(rt.fault)
