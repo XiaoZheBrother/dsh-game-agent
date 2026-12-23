@@ -95,7 +95,7 @@ class Delegation:
         self.has_scope = all(callable(getattr(adapter, k, None))
                              for k in ("bind_scope", "expand_scope", "within_scope"))
         menu = game_task_rules.menu(adapter.scope_help if self.has_scope else None)
-        if self.has_scope and callable(getattr(adapter, "opportunities", None)):
+        if self.has_scope and all(callable(getattr(adapter, k, None)) for k in ("opportunities", "yield_scope")):
             menu += game_mandate.GUIDE
         self.instructions = (self.cooperation.intro() + "\n" + HELP + menu
                              + game_task_rules.GUIDE + "\n" + adapter.help)
@@ -110,6 +110,7 @@ class Delegation:
             + menu
         )
         self.active, self.changes, self.keys = {}, {}, {}
+        self.direct_receipts, self.direct_pending = {}, {}
         self.history, self.pending = deque(maxlen=4), deque()
         self.serial = 0
         self.stopping = False
@@ -229,7 +230,9 @@ class Delegation:
         monitor = game_mandate.Monitor.from_rule(rule, mission, self.adapter)
         if not monitor and rule.keys() - {"event", "subject", "subjects", "test"}:
             raise ValueError("unknown trigger field")
-        game_conditions.validate_rule({k:v for k,v in rule.items() if k!="exceptionsOnly"}, self.rt.driver)
+        game_conditions.validate_rule(
+            {k: v for k, v in rule.items() if k not in ("exceptionsOnly", "afterDirect")}, self.rt.driver
+        )
         if not monitor and "event" in rule and rule["event"] not in self.adapter.events:
             raise ValueError("unsupported local event")
         if mission:
@@ -294,7 +297,51 @@ class Delegation:
                 self._log(p, "armed", scope=p.spec, session=origin.session, observed=origin.tick,
                           after=p.cursor, lessonSource=p.lesson_source)
                 self.active[p.name] = p
+                # A new grant may have been composed before a preset actually fired.
+                if p.monitor:
+                    self._handoff(p, {k: j for k, (at, j) in self.direct_receipts.items() if at > cursor})
             self.rt.cv.notify_all()
+
+    def _handoff(self, p, receipts):
+        """Yield only rights superseded by a successful preset, never queue a new order."""
+        if not receipts or not p.monitor or p.monitor.after_direct == "continue":
+            return
+        for n, old in enumerate(p.bindings):
+            if n in p.dropped:
+                continue
+            reduced, removed, keys = self.adapter.yield_scope(old, receipts)
+            if not removed:
+                continue
+            if reduced is None:
+                p.dropped.add(n)
+            else:
+                p.bindings[n] = reduced
+            p.monitor.detach(removed)
+            self._log(p, "handoff", option=n + 1, removed=removed, by=keys, notice=True)
+        if len(p.dropped) == len(p.bindings):
+            self._drop(p, "handed-back")
+
+    def _reserved(self, p):
+        return bool(self.direct_pending) and any(
+            self.adapter.yield_scope(b, self.direct_pending)[1]
+            for n, b in enumerate(p.bindings) if n not in p.dropped
+        )
+
+    def _reserve(self, job, superseded):
+        """Reserve until receipt. Discard a conflicting ballot, never replay or remap it."""
+        self.direct_pending.update(dict.fromkeys(job.plan.replaces, job.key))
+        for p in list(self.active.values()):
+            if not p.monitor or not p.inquiry:
+                continue
+            if p.key in superseded:
+                # Unselected, never sent. Release the slot even on its last use.
+                p.used -= 1
+                p.monitor.dirty = bool(p.monitor.current)
+                self.rt.cancel({p.key}, "pending-preset")
+            elif not p.key and not job.plan.replaces.isdisjoint(p.inquiry.changes):
+                p.inquiry.invalid.update(p.inquiry.commands)
+                p.monitor.dirty = bool(p.monitor.current)
+                p.monitor.handled = frozenset()
 
     def _drop(self, p, reason, **fields):
         if self.active.get(p.name) is p:
@@ -430,7 +477,7 @@ class Delegation:
                         for i, b in enumerate(p.bindings):
                             if i not in p.dropped:
                                 eligible.update(self.adapter.opportunities(b, sample))
-                    match = p.monitor.advance(eligible, sample, p.busy)
+                    match = p.monitor.advance(eligible, sample, p.busy or self._reserved(p))
                     matches = [match] if match else []
                 elif "event" in rule:
                     # The actor chose raw events, not a debounced notification.
@@ -532,6 +579,9 @@ class Delegation:
             detail = describe(claim, job)
             if detail:
                 actor, order = detail
+                source = self.keys.get(job.key, {})
+                if source.get("via") == "direct-task":
+                    order = dict(order, source=source["via"], intent=source["intent"])
                 rows.setdefault(job.key, {"actors":[],"order":order})["actors"].append(actor)
         return list(rows.values())[-6:]
 
@@ -566,7 +616,7 @@ class Delegation:
             and step.isdecimal() and self.board.owner_of(int(step)) == q.permit.owner
         )
 
-    def _check(self, q, letter, yielding=None):
+    def _check(self, q, letter, yielding=None, superseded=None):
         claims = q.commands[letter][2]
         if reason := self._stale(q):
             return reason
@@ -580,6 +630,12 @@ class Delegation:
             if (job is not self.rt.active and not job.selected and job.viewer is None
                     and (job.withdrawn or (job.request.get("react") and self.rt.expired(job, self.rt.clock())))):
                 # The writer must still close the superseded job for the record.
+                continue
+            if (superseded is not None and q.permit.via == "direct-task" and job is not self.rt.active
+                    and not job.selected and job.viewer is None and not job.yield_to and job.clearance
+                    and (prior := self.active.get(self.keys.get(job.key, {}).get("id")))
+                    and prior.key == job.key and prior.owner == q.permit.owner and prior.monitor):
+                superseded.add(job.key)
                 continue
             if not self._may_yield(q, job, claims):
                 return "conflicting-order"
@@ -610,14 +666,16 @@ class Delegation:
         if selected not in q.commands or p.remaining <= 0:
             raise ValueError("unknown or exhausted option")
         entry = q.commands[selected]
-        yielding = []
-        if reason := self._check(q, selected, yielding):
+        yielding, superseded = [], set()
+        if reason := self._check(q, selected, yielding, superseded):
             self._log(p, "ignored", reason=reason, notice=True, **extra)
             return
         n, request, _ = entry
         source = dict(id=p.name, via=p.via, grantStep=p.step, question=q.serial, option=n + 1, trigger=q.event.get("index"))
         if p.via == "qwen-mission":
             source["choice"] = selected
+        elif p.via == "direct-task":
+            source["intent"] = p.spec["intent"]
         if p.lesson_source:
             source.update(lessonSource=p.lesson_source, trialOf=p.spec["trialOf"], role=p.owner,
                           probe={k:deepcopy(p.spec[k]) for k in ("expect","checkMs")})
@@ -641,6 +699,8 @@ class Delegation:
         )
         p.key = key
         self.keys[key] = source
+        if p.via == "direct-task":
+            self._reserve(rt.by_id[key], superseded)
         for prior in yielding:
             rt.by_id[prior].yield_to = key
         p.used += 1
@@ -651,6 +711,15 @@ class Delegation:
 
     def closed(self, job):
         source = self.keys[job.key]
+        if source["via"] == "direct-task":
+            for claim in job.plan.replaces:
+                if self.direct_pending.get(claim) == job.key:
+                    del self.direct_pending[claim]
+            if job.receipt["status"] in ("submitted", "confirmed"):
+                claims = dict.fromkeys(job.plan.replaces, job.key)
+                self.direct_receipts.update(dict.fromkeys(claims, (job.completed_cursor, job.key)))
+                for grant in list(self.active.values()):
+                    self._handoff(grant, claims)
         # Keep every waypoint until the writer actually gets a receipt. On
         # rejection, withdrawal or expiry a still-valid route can proceed.
         for key in source.get("yielding", ()):

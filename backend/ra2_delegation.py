@@ -122,6 +122,17 @@ class Field:
         return dict(scope, units=[i for n,(_,bound) in enumerate(bindings) if n not in dropped for i in bound])
 
     @staticmethod
+    def yield_scope(binding, receipts):
+        """Only a scope that already permits subsets can keep a partial group."""
+        scope, bound = binding
+        hits = {uid: receipts["entity:" + uid] for uid in bound if "entity:" + uid in receipts}
+        if not hits:
+            return binding, [], []
+        keep = {i: v for i, v in bound.items() if i not in hits} if scope.get("mode") == "available" else {}
+        remaining = (dict(scope, units=list(keep)), keep) if keep else None
+        return remaining, [i for i in bound if i not in keep], sorted(set(hits.values()))
+
+    @staticmethod
     def narrow_scope(binding, sample):
         """Forget any departed ID permanently. Hidden and still owned is not lost."""
         scope, bound = binding
