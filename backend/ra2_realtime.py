@@ -603,9 +603,10 @@ class Ra2:
         return {
             "cash": view.get("cash"),
             "frame": sample.tick,
-            "mine": {i: dict(type=u.get("type"), health=u.get("health"), mission=u.get("mission"),
+            # Collection predicates evaluate each row without its dictionary key.
+            "mine": {i: dict(id=i, type=u.get("type"), health=u.get("health"), mission=u.get("mission"),
                              visible=i in visible, **(u.get("cell") or {})) for i,u in mine.items()},
-            "seen": {i: dict(type=u.get("type"), owner=u.get("owner"), relation=None if u.get("relation") in ("unknown", "") else u.get("relation"),
+            "seen": {i: dict(id=i, type=u.get("type"), owner=u.get("owner"), relation=None if u.get("relation") in ("unknown", "") else u.get("relation"),
                              **(u.get("cell") or {})) for i,u in visible.items() if i not in mine},
         }
 

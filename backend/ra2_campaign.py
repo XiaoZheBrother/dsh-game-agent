@@ -144,7 +144,7 @@ class CampaignTools:
     live_signals = frozenset({"hud", "support-change"})
     fast_signals = frozenset({"damage", "contact", "roster-left"})
     fact_help = """
-本游戏 test 路径可读 ["cash"]、["frame"]、["mine","对象ID","属性"]、["seen","对象ID","属性"]。mine 属性有 health、visible(布尔)、mission、type、x、y；seen 对应 inViewOthers，只有 type、owner、relation、x、y。count 集合为 mine 或 seen。事件按可观察到的事实，不推断阵营；离开视野不代表死亡。"""
+本游戏 test 路径可读 ["cash"]、["frame"]、["mine","对象ID","属性"]、["seen","对象ID","属性"]。mine 属性有 id、health、visible(布尔)、mission、type、x、y；seen 对应 inViewOthers，有 id、type、owner、relation、x、y。count 集合为 mine 或 seen，where 中 id 为字符串。事件按可观察到的事实，不推断阵营；离开视野不代表死亡。"""
     reaction_tools = game_dispatch.TOOLS + "\n" + game_conditions.TOOLS + fact_help
 
     break_observation = (interrupts - {"contact"}) | {"read-error"}

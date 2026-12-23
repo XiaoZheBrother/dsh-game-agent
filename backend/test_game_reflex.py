@@ -218,6 +218,26 @@ def test_unknown_relation_or_incomplete_count_cannot_authorize(desk):
     assert not matches({"count": "seen", "where": {"path": ["relation"], "eq": 2}, "eq": 0}, facts)
 
 
+def test_roster_filter_can_count_by_public_id_as_objects_leave_view(desk):
+    from game_conditions import event_matches, level
+    from ra2_realtime import Ra2
+
+    def member(group, uid):
+        return {"count": group, "where": {"path": ["id"], "eq": uid}, "gte": 1}
+
+    rule = {"event": "left-view", "subject": "8", "test": member("seen", "7")}
+    play(desk.rt, 2, owned=[{"id": 2}], entities=[{"id": 2}, {"id": 7, "relation": "unknown"}])
+    facts = Ra2.facts(desk.rt.latest)
+    assert event_matches({"kind": "left-view", "ids": ["8"]}, rule)
+    assert level(rule["test"], facts) is True
+    assert level(member("mine", "2"), facts) is True
+    assert level(member("seen", "2"), facts) is False
+    assert level(member("seen", "8"), facts) is False
+    assert level({"path": ["seen", "7", "relation"], "eq": "enemy"}, facts) is None
+    play(desk.rt, 3, owned=[{"id": 2}], entities=[])
+    assert level(rule["test"], Ra2.facts(desk.rt.latest)) is False
+
+
 def test_late_reaction_may_not_erase_newer_order(desk):
     active(desk)
     rt = desk.rt
