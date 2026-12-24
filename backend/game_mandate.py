@@ -3,6 +3,49 @@
 from dataclasses import dataclass, field
 
 EVENT = "opportunity"
+
+
+@dataclass
+class Waypoints:
+    """Actor-supplied choices, not a route planner. One owner, one trip in flight.
+
+    A vote cannot advance this list. The writer must report success and the
+    adapter must then observe all commanded members simultaneously in range.
+    """
+    points: tuple
+    tolerance: int
+    visited: set = field(default_factory=set)
+    traveling: tuple | None = None
+
+    def remaining(self):
+        return [p for i,p in enumerate(self.points) if i not in self.visited]
+
+    def offered(self):
+        return [] if self.traveling else self.remaining()
+
+    def acknowledge(self, key, frame, subjects, point):
+        if point is None:
+            if self.traveling and set(subjects).intersection(self.traveling[2]):
+                self.traveling = None
+            return
+        if subjects and point in self.offered():
+            self.traveling = (key, frame, tuple(subjects), self.points.index(point))
+
+    def observe(self, tick, positions, distance):
+        if not self.traveling or tick <= self.traveling[1]:
+            return
+        key, _, ids, index = self.traveling
+        if not all(i in positions and distance(positions[i], self.points[index]) <= self.tolerance
+                   for i in ids):
+            return
+        self.visited.add(index)
+        self.traveling = None
+        return {"order": key, "visitedFrame": tick, "point": self.points[index], "remaining": len(self.remaining())}
+
+    def public(self):
+        return {"visited": [self.points[i] for i in sorted(self.visited)],
+                "movingTo": self.points[self.traveling[-1]] if self.traveling else None}
+
 GUIDE = (
     '\n前线可按任务持续托管给 Qwen。tasks 的 scope 模式另可用 when:{event:"opportunity",'
     "exceptionsOnly:true}，可附 test。登记时已有机会、范围内新对象出现或可行动集合改变时，"

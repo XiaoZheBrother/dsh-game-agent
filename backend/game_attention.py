@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from time import time
 
 import game_conditions
@@ -73,6 +74,35 @@ class Edges:
         return changed
 
 
+class Briefings:
+    """Deduplicate advisory wakeups only. Raw observations stay visible on the next turn."""
+
+    def __init__(self):
+        self.notice = None
+        self.objects = {}
+        self.merged = {}
+
+    def repeat(self, event, sample, contact_key, *, explicit=False, passive=False):
+        kind = event["kind"]
+        duplicate = False
+        if kind == "hud" and passive:
+            key = tuple(unicodedata.normalize("NFKC", row.get("text") or "").strip()
+                        for row in event.get("lines", ()) if isinstance(row, dict))
+            duplicate = bool(key and all(key) and key == self.notice)
+            self.notice = key
+        elif kind == "contact" and contact_key and passive:
+            keys = contact_key(sample, event)
+            duplicate = bool(keys) and all(self.objects.get(k) == v for k,v in keys.items())
+            self.objects.update(keys)
+        elif kind in ("damage", "roster-left", "capacity-loss", "progress-changed"):
+            self.objects.clear()
+            self.notice = None
+        if not duplicate or explicit:
+            return False
+        self.merged[kind] = self.merged.get(kind, 0) + 1
+        return True
+
+
 class Watch:
     """A cursor independent of admission and of the model's in-flight supplements."""
 
@@ -87,6 +117,7 @@ class Watch:
         self.last_strategy = 0
         self.last_material = 0
         self.stalls = set()
+        self.briefings = Briefings() if getattr(loop.tools, "merge_briefings", False) else None
 
     def _event(self, event, sample, wait, direct):
         role = self.loop.role
@@ -132,6 +163,11 @@ class Watch:
         found = None
         for event in self.rt.events[self.scanned : stop]:
             kind = event["kind"]
+            if self.briefings and not self.primary and self.briefings.repeat(
+                event, sample, getattr(self.loop.tools, "contact_key", None),
+                explicit=kind in (wait.get("stopOn") or ()), passive=not self.loop.role.controls
+            ):
+                continue
             if (not self.edges.new(event) or passive_roster_event(event)) and kind not in (wait.get("stopOn") or ()):
                 continue
             if kind in ("start", "hud", "production-ready", "joined", "arrived", "support-change"):
@@ -162,6 +198,9 @@ class Watch:
 
     def mark(self, sample, cursor):
         self._scan(sample, cursor, cursor, {}, set())
+        if self.briefings and self.briefings.merged:
+            self.wake["alsoObserved"] = self.briefings.merged
+            self.briefings.merged = {}
         self.loop.log("wake", dict(self.wake, step=self.loop.step, at=time(), frame=sample.tick))
 
     def strategy_due(self):

@@ -11,6 +11,9 @@ from pathlib import Path
 
 from game_campaign import Archive, Memories, asset_key, board_key, checkpoints, fingerprint
 from game_survey import ContactLog, Survey, visible_contacts
+from game_mission_course import CampaignGoals
+from game_tactical_memory import Comparisons
+from ra2_tactical_memory import Recorder
 from game_campaign_evidence import Trace, xy
 from game_campaign_review import evidence, reflection_context, selected_point
 from game_control import Subject
@@ -34,6 +37,15 @@ PROTOCOL = (
 
 
 SURVEY = (
+    "\nmission 记录任务进展。stage 是己方最近全局判断，change 是这一阶段起的事实增量，改措辞、移镜、发令或抵达都不能证明任务已完成。"
+    "new 首见敌方对象、lost 离屏、resighted 再见、ordered 指令已交、areas 足迹拓展、crossings 跨区、joined/left 名册增减。"
+    "unchanged 各项=[本角色观测到没有这一变化的秒数,期间提交命令数,跨区次数]，不因换计划而重置。缺项可能因刚变化。"
+    "offscreen 是失联数，unresolved 是部分末次目击，at 为游戏帧。attempt=操作回执，nextOrder 是原编队中有人后续收的新指令；"
+    "initial/nearest/best[距离,帧]/farthest 为原接令成员到末见处的初始/当前/最小/最大格距，turnedBack 表示曾接近，均不能证明搜完。"
+    "map(unresolved=true,type=可选型号) 可重查。仅明确原生消灭证据可确认，当前视野接口通常不提供单体击毁判定。"
+    "resources.roster=[类型,现有,新入,离开,侧栏列出]，新入和离开含归属变化，不等于生产与阵亡。操作者的 mission 省略未变项。"
+    "以完成任务为目标，能补充兵力时同时考虑补充速度、可用资源、时间和错过机会的代价，战损只是其中一项。风险与打法自行判断。"
+    "仅 strategy 的战略报告可另附 milestone(自己定义的阶段名，同一阶段沿用)、trackTypes(希望持续关注的型号列表，[]清空)，只影响观察。"
     "\n地图记录只含自己走过和当时屏幕所见。survey 是本局轨迹，分区坐标为格坐标整除 sectorSize。"
     "sinceLast=[新增区数,跨区次数,其中进入已走区次数]；newSectorFrame 是最近拓展的帧。"
     "sameGround=[本角色观测己方足迹未扩展的秒数,期间跨入旧区次数,其中同一单位A到B再回A次数,新见的区域和型号组合数]。按单位计，编队、护航或防守也会产生往返。"
@@ -228,7 +240,7 @@ class _Actors:
         return set(unchanged)
 
 
-def from_match(root, *, legacy=False, sightings=None):
+def from_match(root, *, legacy=False, sightings=None, tactics=None):
     """Rebuild after the gzip writer closes. Never infer a loss from a crash or a HUD string."""
     root = Path(root).resolve()
     samples = _sessions(root)
@@ -242,6 +254,8 @@ def from_match(root, *, legacy=False, sightings=None):
     if asset and sightings is None:
         sightings = ContactLog()
     commands, rejected = accepted_orders(root, sid)
+    tactical = (Recorder(root, sid, commands, start=m, ended=ended, last=result["frame"])
+                if tactics is not None else None)
     episode.problems.update(rejected)
     signals = {}
     active_events = (
@@ -269,6 +283,8 @@ def from_match(root, *, legacy=False, sightings=None):
             or frame > result["frame"]
         ):
             raise ValueError("Inconsistent visible campaign journal")
+        if tactical:
+            tactical.sample(meta, state, first or t - episode.at > episode.max_gap)
         if first:
             episode.separate(frame)
             while commands and commands[0][0] < t:
@@ -320,6 +336,8 @@ def from_match(root, *, legacy=False, sightings=None):
     data["briefHash"] = fingerprint(brief)
     if asset:
         data.update(contacts=sightings.rows(), asset=asset)
+    if tactical:
+        tactics.extend(tactical.finish(data))
     return data
 
 
@@ -330,9 +348,9 @@ def verify_owner(shelf, root):
     return pin
 
 
-def checked_recording(shelf, root, *, legacy=False, sightings=None):
+def checked_recording(shelf, root, *, legacy=False, sightings=None, tactics=None):
     pin = verify_owner(shelf, root) if (root / PIN).exists() else None
-    item = from_match(root, legacy=legacy, sightings=sightings)
+    item = from_match(root, legacy=legacy, sightings=sightings, tactics=tactics)
     if not pin:
         return item
     receipt = json.loads(_doc(root / "同关背板.json"))
@@ -390,6 +408,8 @@ class CampaignMemory:
         self.old = Memories(items)
         self.board = board
         self.survey = None
+        self.goals = CampaignGoals()
+        self.comparisons = Comparisons(self.old.by_ref, {})
 
     @classmethod
     def start(cls, db, home, root, brief, sample, resuming, *, assets=(), coverage=None):
@@ -432,6 +452,8 @@ class CampaignMemory:
                 raise ValueError("Invalid campaign binding")
         items = shelf.load(key, sid, at, pin=pin)
         result = cls(shelf, sid, items, key)
+        cases, case_pin = shelf.load_tactics(items, pin=saved.get("tactics", {}) if pin is not None else None)
+        result.comparisons = Comparisons(result.old.by_ref, cases)
         result.player = (world if resuming else sample.world)["player"]
         if coverage is not None:
             result.survey = Survey(result.old.by_ref, coverage, sid)
@@ -443,6 +465,7 @@ class CampaignMemory:
                 "profile": shelf.profile,
                 "archive": archive_id,
                 "records": result.old.pin,
+                **({"tactics": case_pin} if case_pin else {}),
                 **({"asset": asset} if asset else {}),
             }
             atomic(manifest, saved)
@@ -451,6 +474,17 @@ class CampaignMemory:
 
     def intro(self, prior):
         old = PROTOCOL + "\npreviousAttempts " + compact(_old_archive(self.old, prior)) if self.old.items else ""
+        if self.comparisons.catalogue:
+            old += ("\npreviousTactics 是同关旧局的分队实录，只读。result/seconds 是全局胜负和实耗，"
+                    "triggered=[来源,触发条件,动作,人数,次数]。单步 observed 为起始观察帧，seen 为 seenAt 帧实见（含补充观察），"
+                    "when 是当时授权的触发条件。after 最多观察20秒，至改令或离开名册即截断，"
+                    "drop 为可见掉血、left 离开名册、bestMaxGap 全队最远者距目标的最小格数，newInView 含重新出现，"
+                    "seenAgain 是之后同对象重现[帧,x,y]。不能据此断言因果、清场。unissued 未执行，"
+                    "interruptedBy 为打断它的原操作。pressure 出现掉血或离队，observed 曾接近至同格或有新的目击。"
+                    "可用 recall(topic=campaign,tactics=true)，可附 type、center、attempt、step，旧授权不沿用。"
+                    "\npreviousTactics " + compact(self.comparisons.overview())
+                    + "\n旧局片段（重现间隔最长、移动后视野中新增对象最多，仅列有记录的各一例） "
+                    + compact(self.comparisons.highlights()))
         if not self.survey:
             return old
         return old + SURVEY + "\npreviousSightings " + compact(self.survey.archive())
@@ -479,7 +513,8 @@ class CampaignMemory:
     def finish(self, root):
         if fingerprint(json.loads(_doc(root / PIN))) != self.binding:
             raise ValueError("Changed binding at settlement")
-        item = from_match(root)
+        cases = []
+        item = from_match(root, tactics=cases)
         if self.board != item["scope"] or self.session != item["session"]:
             raise ValueError("Changed match at settlement")
         new = self.archive.save(item)
@@ -498,10 +533,23 @@ class CampaignMemory:
             },
         )
         atomic(root / "成败对照.json", evidence(root, self.old, item))
+        if cases:
+            added = self.archive.add_tactics(item, cases)
+            atomic(root / "战术背板.json", {
+                "session": self.session, "added": added, "count": len(cases),
+                "cases": cases, "digest": fingerprint(cases),
+            })
 
     def ask(self, sample, params):
         if sample.session != self.session:
             return {"error": "different campaign"}
+        if params.get("tactics") is True:
+            point = xy({"cell": params.get("center")})
+            name = params.get("type")
+            if "center" in params and point is None or name is not None and not isinstance(name, str):
+                return {"error": "Expected center:{x,y} or type string"}
+            return {"previousTactics": self.comparisons.select(center=point, kinds=(name,) if name else (),
+                    ref=params.get("attempt"), step=params.get("step"))}
         if params.get("sightings") is True and self.survey:
             point = xy({"cell": params.get("center")})
             if "center" in params and point is None:
@@ -520,13 +568,47 @@ class CampaignMemory:
         signals = [v["text"] for v in _hud(packet.get("hud", [])) if v["frame"] <= sample.tick]
         return self.old.observe(role, sample.tick, *facts(sample.world), signals)
 
+    def adopt(self, sample, advice, mission):
+        if self.survey and sample.session == self.session and mission.get("frame") == sample.tick:
+            with self.survey.coverage.lock:
+                self.goals.adopt(sample.tick, advice, mission["totals"])
+
+    def course(self, role, sample):
+        cover = self.survey.coverage
+        world = sample.world
+        available = {v["type"] for v in world.get("sidebar") or () if isinstance(v, dict)
+                     and isinstance(v.get("type"), str)}
+        queues = [v["type"] for v in world.get("production") or () if isinstance(v, dict) and v.get("type")]
+        with cover.lock:
+            if not cover.search or cover.session != sample.session or cover.tick != sample.tick:
+                return {}
+            report = self.goals.snapshot(cover.search.course, sample.tick, len(cover.passed), cover.moves,
+                                         world.get("cash"), available, queues, full=role != "intel")
+            if report:
+                self.goals.compare(role, getattr(sample, "clock", None), report)
+            return report
+
     def attach(self, role, sample, packet):
         try:
             if self.survey and sample.session == self.session and not sample.world.get("terminal"):
+                if role in ("front", "base", "strategy", "intel") and (progress := self.course(role, sample)):
+                    if role == "base":
+                        progress.pop("unresolved", None)
+                    if role == "intel":
+                        progress.pop("stage", None)
+                    packet["mission"] = progress
                 if packet.get("survey", {}).get("asOf", -1) > sample.tick:
                     packet.pop("survey", None)
                 if report := self.survey.update(role, sample.tick, clock=getattr(sample, "clock", None)):
                     packet["survey"] = report
+                if role in ("front", "strategy") and self.comparisons.catalogue:
+                    enemies = [v for v in _values(sample.world.get("entities", {}))
+                               if v.get("relation") == "enemy" and v.get("type") and xy(v)]
+                    if enemies:
+                        cases = self.comparisons.offer(role, sample.tick, {v["type"] for v in enemies},
+                                                       xy(enemies[0]))
+                        if cases:
+                            packet["previousTactics"] = cases
             cue = self.near(role, sample, packet)
             if cue:
                 packet["previousAttempts"] = cue
@@ -600,14 +682,18 @@ def import_main():
         print(compact({"linked": linked, "checked": True, "asset": asset_key(args.scenario_asset)}))
         return
     for root in args.matches:
-        item = checked_recording(book, root, legacy=args.legacy_campaign)
+        cases = []
+        item = checked_recording(book, root, legacy=args.legacy_campaign, tactics=cases)
         written = book.save(item) if args.write else False
+        if args.write:
+            book.add_tactics(item, cases)
         print(
             compact(
                 {
                     "session": item["session"],
                     "result": item["outcome"],
                     "tracks": len(item["tracks"]),
+                    "tactics": len(cases),
                     "sites": len(item["landmarks"]),
                     "status": ("new" if written else "existing") if args.write else "checked",
                 }

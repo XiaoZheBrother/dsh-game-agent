@@ -148,6 +148,21 @@ class CampaignTools:
     continuous_signals = frozenset({"damage"})
     live_signals = frozenset({"hud", "support-change"})
     fast_signals = frozenset({"damage", "contact", "roster-left"})
+    merge_briefings = True
+
+    @staticmethod
+    def urgent_for(role, event):
+        return role == "base" and (event["kind"] == "capacity-loss" or
+                                   event["kind"] in ("damage", "roster-left") and "building" in event.get("kinds", ()))
+
+    @staticmethod
+    def contact_key(sample, event):
+        seen = ra2_attention.entities(sample.world, "entities")
+        ids = [str(u) for u in event.get("ids", ())]
+        if not all(u in seen and seen[u].get("cell") for u in ids):
+            return {}
+        return {u: tuple(seen[u].get(k) for k in ("kind","owner","relation","type","cell","health"))
+                for u in ids}
     fact_help = """
 本游戏 test 路径可读 ["cash"]、["frame"]、["mine","对象ID","属性"]、["seen","对象ID","属性"]。mine 属性有 id、health、visible(布尔)、mission、type、x、y；seen 对应 inViewOthers，有 id、type、owner、relation、x、y。count 集合为 mine 或 seen，where 中 id 为字符串。事件按可观察到的事实，不推断阵营；离开视野不代表死亡。"""
     reaction_tools = game_dispatch.TOOLS + "\n" + game_conditions.TOOLS + fact_help
@@ -287,6 +302,11 @@ class CampaignTools:
                 more.update(self.viewer_book.lookup(query, params.get("page", 1)))
             return {"ownExperience": local, **more} if more else local
         if name == "map":
+            if params.get("unresolved") is True:
+                focus = params.get("type")
+                return self.game.timeline.coverage.unresolved(
+                    sample.session, sample.tick, (focus,) if isinstance(focus, str) else ()
+                )
             if params.get("missed") is True:
                 return self.game.timeline.coverage.recheck(sample.session, sample.tick)
             return self.game.timeline.read(params.get("center"), params.get("radius"))

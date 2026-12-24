@@ -55,6 +55,7 @@ _WINS = {"victory", "win"}
 _LOSSES = {"defeat", "loss"}
 _TABLE = "game_campaign_attempts_v1"
 _LINKS = "game_campaign_sources_v2"
+_TACTICS = "game_campaign_tactics_v1"
 
 
 class Archive:
@@ -62,6 +63,57 @@ class Archive:
 
     def __init__(self, path, profile):
         self.path, self.profile = Path(path).resolve(), fingerprint(str(profile))
+
+    def add_tactics(self, item, cases):
+        """Optional immutable companion to an already settled, verified attempt."""
+        if not cases:
+            return False
+        base = fingerprint(item)
+        sid = item["session"]
+        body = _json({"session": sid, "base": base, "cases": cases})
+        digest = fingerprint(body)
+        with closing(sqlite3.connect(self.path.as_uri()+"?mode=rw", uri=True, timeout=3)) as db, db:
+            row = db.execute(f"SELECT digest FROM {_TABLE} WHERE profile=? AND session=?",
+                             (self.profile, sid)).fetchone()
+            if row != (base,):
+                raise ValueError("Tactical record has no matching completed attempt")
+            db.execute(f"""CREATE TABLE IF NOT EXISTS {_TACTICS}(
+                profile TEXT NOT NULL, session TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY(profile,session))""")
+            put = db.execute(f"INSERT OR IGNORE INTO {_TACTICS} VALUES (?,?,?,?)",
+                             (self.profile, sid, digest, body))
+            if db.execute(f"SELECT digest,payload FROM {_TACTICS} WHERE profile=? AND session=?",
+                          (self.profile, sid)).fetchone() != (digest, body):
+                raise ValueError("Tactical records for this attempt differ")
+            return bool(put.rowcount)
+
+    def load_tactics(self, items, *, pin=None):
+        """Items have already passed load()'s player, scenario and start-time checks."""
+        if not items or pin == {}:
+            if pin:
+                raise ValueError("Unbound tactical records")
+            return {}, {}
+        data, found = {}, {}
+        with closing(sqlite3.connect(self.path.as_uri()+"?mode=ro", uri=True, timeout=3)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_TACTICS,)).fetchone():
+                for item in items:
+                    sid = item["session"]
+                    if pin is not None and sid not in pin:
+                        continue
+                    row = db.execute(f"SELECT digest,payload FROM {_TACTICS} WHERE profile=? AND session=?",
+                                     (self.profile, sid)).fetchone()
+                    if not row:
+                        continue
+                    digest, body = row
+                    entry = json.loads(body)
+                    base = item["sourceDigest"] if "sourceScope" in item else fingerprint(item)
+                    if fingerprint(body) != digest or entry["session"] != sid or entry["base"] != base:
+                        raise ValueError("Broken tactical provenance")
+                    found[sid] = digest
+                    data[_ref(item)] = entry["cases"]
+        if pin is not None and pin != found:
+            raise ValueError("Original tactical record missing or changed")
+        return data, found
 
     def save(self, item):
         if (

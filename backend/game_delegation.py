@@ -349,7 +349,13 @@ class Delegation:
 
     def _handoff(self, p, receipts):
         """Yield only rights superseded by a successful preset, never queue a new order."""
-        if not receipts or not p.monitor or p.monitor.after_direct == "continue":
+        if not receipts or not p.monitor:
+            return
+        if p.monitor.after_direct == "continue":
+            if cancel := getattr(self.adapter, "cancel_leg", None):
+                for n, old in enumerate(p.bindings):
+                    if n not in p.dropped and (prior := cancel(old, receipts)):
+                        self._log(p, "leg-superseded", option=n + 1, order=prior, notice=True)
             return
         for n, old in enumerate(p.bindings):
             if n in p.dropped:
@@ -532,6 +538,19 @@ class Delegation:
                 self._narrow(p, sample)
                 if self.active.get(p.name) is not p:
                     continue
+                if p.monitor and (progress := getattr(self.adapter, "progress_scope", None)):
+                    for n, binding in enumerate(p.bindings):
+                        if n in p.dropped or not (visit := progress(binding, sample, self.rt.last_change)):
+                            continue
+                        if visit.get("interrupted"):
+                            self._drop(p, "itinerary-interrupted", notice=True, **visit)
+                            break
+                        self._log(p, "visited", **visit)
+                        if not visit["remaining"]:
+                            self._drop(p, "itinerary-end", notice=True)
+                            break
+                    if self.active.get(p.name) is not p:
+                        continue
                 level = self._condition(p, sample)
                 rising, p.level = level and not p.level, level
                 rule = p.spec["when"]
@@ -790,6 +809,9 @@ class Delegation:
                     prior.withdrawn = "route superseded by " + job.key
         p = self.active.get(source["id"])
         if p and p.key == job.key:
+            if (p.monitor and job.receipt.get("status") in ("submitted", "confirmed")
+                    and (ack := getattr(self.adapter, "submitted_scope", None))):
+                ack(p.bindings[source["option"]-1], job)
             self.checks.arm(self, p, job, source)
             if p.monitor and job.receipt.get("status") not in {"submitted","confirmed"}:
                 p.monitor.handled = frozenset()

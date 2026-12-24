@@ -9,6 +9,7 @@ from math import isfinite
 from threading import RLock
 
 from game_campaign_evidence import xy
+from game_mission_course import MissionCourse
 
 
 def _tile(point, size):
@@ -49,6 +50,7 @@ class SearchJournal:
         self.submitted = {}
         self.pending = {}
         self.visible = set()
+        self.course = MissionCourse()
 
     @property
     def later(self):
@@ -78,6 +80,7 @@ class SearchJournal:
 
     def consume(self, row):
         with self.coverage.lock:
+            self.course.dispatch(row)
             key = row["key"]
             if row["status"] == "queued":
                 request = row.get("request") or {}
@@ -132,8 +135,11 @@ class SearchJournal:
             self.submitted = {k: v for k, v in self.submitted.items() if k[0] not in changed}
         self.identities.update(identity)
         self.last.update(now)
-        if self.pending and self.transient:
+        if self.transient:
             positions = {k: pos for k, pos in positions.items() if not self.transient(owned.get(k, {}))}
+        roster = {uid: row["type"] for uid, row in owned.items()
+                  if row.get("type") and not (self.transient and self.transient(row))}
+        self.course.observe(tick, now, changed, positions, roster)
         for ref, item in list(self.pending.items()):
             uid = ref[0]
             if uid not in self.last or (uid in now and uid not in self.visible):
@@ -211,6 +217,12 @@ class Coverage:
             if self.session != session or self.tick > tick or self.search is None:
                 return {"available": False}
             return {"asOf": self.tick, "missed": deepcopy(self.search.missing())}
+
+    def unresolved(self, session, tick, focus=()):
+        with self.lock:
+            if self.session != session or tick != self.tick or self.search is None:
+                return {"available": False}
+            return self.search.course.view(tick, focus, limit=32) or {"available": False}
 
     def read(self, session, tick, anchors):
         with self.lock:

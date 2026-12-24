@@ -138,7 +138,37 @@ class Field:
 
     @staticmethod
     def remaining_scope(scope, bindings, dropped):
+        if bindings and (route := bindings[0][0].get("_journey")):
+            scope = dict(scope, journey=deepcopy(route.public()))
         return dict(scope, units=[i for n,(_,bound) in enumerate(bindings) if n not in dropped for i in bound])
+
+    @staticmethod
+    def cancel_leg(binding, receipts):
+        if (route := binding[0].get("_journey")) and route.traveling:
+            key, _, members, _ = route.traveling
+            if any("entity:" + i in receipts for i in members):
+                route.traveling = None
+                return key
+
+    @staticmethod
+    def progress_scope(binding, sample, latest):
+        if route := binding[0].get("_journey"):
+            mine = entities(sample.world, "owned")
+            if route.traveling:
+                key, _, members, _ = route.traveling
+                for uid in members:
+                    last = latest.get("entity:" + uid)
+                    if uid not in binding[1] or not last or last.key != key:
+                        return {"interrupted": key}
+            return route.observe(sample.tick, {k:v["cell"] for k,v in mine.items()
+                                                if k in binding[1] and v.get("cell")},
+                                 ra2_mission.distance)
+
+    @staticmethod
+    def submitted_scope(binding, job):
+        if route := binding[0].get("_journey"):
+            params = job.request["params"]
+            route.acknowledge(job.key, job.last_known_tick, params["units"], params.get("cell"))
 
     @staticmethod
     def yield_scope(binding, receipts):
@@ -192,7 +222,15 @@ class Field:
     @classmethod
     def opportunities(cls, binding, sample):
         scope = cls._visible(binding, sample)
-        return ra2_mission.choices(scope, sample.world) if scope else {}
+        if not scope:
+            return {}
+        result = ra2_mission.choices(scope, sample.world)
+        if (route := scope.get("_journey")) and route.offered():
+            points = ra2_mission._points(scope, sample.world)
+            for i, p in enumerate(route.points):
+                if ra2_mission._dest(scope, p, points):
+                    result[f"visit:{i}"] = tuple(scope["units"])
+        return result
 
     @classmethod
     def filter_gap(cls, binding, sample):

@@ -778,6 +778,7 @@ def assemble(
             pools[model] = Admission(
                 rt, model, pacing.get(model), getattr(tools, "live_signals", {"hud"}),
                 primary=roles.primary, fast_signals=getattr(tools, "fast_signals", ()),
+                urgent_for=getattr(tools, "urgent_for", None),
             )
         pool = pools[model]
         if hasattr(actor, "on_throttle"):
@@ -787,7 +788,9 @@ def assemble(
     if advisor is not None and hasattr(advisor, "admission"):
         advisor.admission = bind(advisor.actor, "strategy")
     if event_driven and advisor is not None and hasattr(advisor, "watch"):
-        advisor.watch = rt.strategy_watch = StrategyWatch(rt, roles, tools, advisor.lifetime, local_control)
+        advisor.watch = rt.strategy_watch = StrategyWatch(
+            rt, roles, tools, advisor.lifetime, local_control,
+            group_seconds=getattr(advisor, "interval", 0) if getattr(tools, "merge_briefings", False) else 0)
         advisor.context += advisor.watch.brief
         if local_control:
             advisor.context += "\n" + game_cooperation.STRATEGY

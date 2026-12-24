@@ -89,6 +89,7 @@ class Ticket:
     controls: bool
     urgent: str | None = None
     last_notice: dict | None = None
+    owner_urgent: bool = False
 
 
 class Admission:
@@ -96,11 +97,12 @@ class Admission:
     Waiting does not hold the observation or action writer lock.
     """
 
-    def __init__(self, rt, model, pace, priority_signals, *, primary=None, fast_signals=()):
+    def __init__(self, rt, model, pace, priority_signals, *, primary=None, fast_signals=(), urgent_for=None):
         self.rt, self.model = rt, model
         self.window = Window(pace) if pace else None
         self.primary = primary
         self.fast_signals = frozenset(fast_signals)
+        self.urgent_for = urgent_for
         self.priority_signals = set(priority_signals) | {"viewer-command"}
         self.waiters = {}
         self.retrying = set()
@@ -130,23 +132,26 @@ class Admission:
                         ticket.last_notice = event
                         if same:
                             continue
+                    routed = self.urgent_for and self.urgent_for(ticket.name, event)
+                    if routed:
+                        ticket.owner_urgent = True
                     if event["kind"] in self.priority_signals or (
                         ticket.name == self.primary and event["kind"] in self.fast_signals
-                    ):
+                    ) or routed:
                         ticket.urgent = event["kind"]
                 ticket.cursor = len(self.rt.events)
 
         # Bounded priority: even a flood of new events must not starve an observer.
         def rank(t):
-            return t.queued - spacing * (int(t.controls) + 2 * bool(t.urgent))
+            return t.queued - (spacing or 0.5) * (int(t.controls) + 2 * bool(t.urgent))
 
-        # A background retry does not own the controller. Only the primary
-        # may advance during backoff, still under the same rolling budget.
-        # Never start another request for the role already retrying.
+        # Preserve the primary's slot. On adapters that route emergencies to
+        # specific controllers, another owner may also use a reserved slot.
+        # Observers and a role's own retries cannot start a second request.
         if self.retrying:
-            if self.primary in self.retrying:
-                return None
-            return self.waiters.get(self.primary)
+            return min((t for t in self.waiters.values() if t.name not in self.retrying
+                        and (t.name == self.primary or (t.controls and t.owner_urgent))),
+                       key=rank, default=None)
         head = min(self.waiters.values(), key=rank)
         if self.window and not head.urgent:
             now = self.rt.clock()

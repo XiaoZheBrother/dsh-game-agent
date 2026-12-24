@@ -3,7 +3,7 @@
 from ra2_attention import entities, distance
 from ra2_travel import cell
 from game_task_rules import AmbiguousScope, destinations
-from game_mandate import EVENT
+from game_mandate import EVENT, Waypoints
 
 TRAVEL = frozenset({"move", "attack-move"})
 RANGED = TRAVEL | {"attack"}
@@ -15,7 +15,12 @@ HELP = (
     "省略时在半径内采样。intent 仅传递意图，不生成坐标或命令。"
     "mode:available 可只用名单内当前可见可控的成员，攻击时按各目标取范围内成员。失去控制的成员永不补回。"
     "targetTypes 按具体型号、targetKinds 按类别筛选攻击目标。两者皆可省略，两个都填取交集。"
-    "filterGap 列出范围内因筛选未授权的可见型号及其类别。opportunity 限含 attack 的 group 或 available，"
+    "filterGap 列出范围内因筛选未授权的可见型号及其类别。opportunity 使用 group 或 available，通常含 attack。"
+    "想让 Qwen 持续选择航点时，可在 opportunity 的 scope 里加 visitRadius(非负整数，小于 radius) 和 destinations。"
+    "已经在容差内的点不发移动票，也不补记到达，离开后才可再选。"
+    "只允许 move、attack-move 中一种或两种，可另含 attack。起步、实测到达后，它可自主从未到且范围内的指定点选下一步，"
+    "也可不动或交还。成员需要在镜头内才可下令。visitRadius 按该次接令成员同时与目标点相距格数核对，"
+    "中途改攻不算到达，点全部走完即交还。journey 记录进度。未设置 visitRadius 时不触发自主走点。"
     "本游戏 reconsiderOn 支持 damage（可行动成员受击）。"
     "只认当前能确认的可见敌人。半径约束每次点选，不保证游戏寻路或追击范围。"
 )
@@ -38,7 +43,7 @@ def _position(value):
 
 
 def groups(scope, rule, allowed):
-    if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes", "targetKinds", "destinations"}:
+    if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes", "targetKinds", "destinations", "visitRadius"}:
         raise ValueError("unknown scope field")
     units, actions = scope.get("units"), scope.get("actions")
     if not _distinct(units) or len(units) > 64:
@@ -59,8 +64,17 @@ def groups(scope, rule, allowed):
     for field in ("targetTypes", "targetKinds"):
         if field in scope and ("attack" not in actions or not _distinct(scope[field])):
             raise ValueError(field + " requires attack and distinct target values")
-    if rule.get("event") == EVENT and ("attack" not in actions or mode not in ("group","available")):
-        raise ValueError("opportunity requires attack and group or available")
+    if "visitRadius" in scope:
+        radius = scope["visitRadius"]
+        if (rule.get("event") != EVENT or not points or type(radius) is not int
+                or not 0 <= radius < scope["radius"] or set(actions) - RANGED):
+            raise ValueError("visitRadius requires opportunity, explicit destinations and 0 <= visitRadius < radius")
+        if len(points)*len(set(actions) & TRAVEL) + int("attack" in actions) > 16:
+            raise ValueError("too many waypoint actions for a ballot")
+        scope = dict(scope, _journey=Waypoints(tuple(points), radius))
+    if rule.get("event") == EVENT and (("attack" not in actions and "_journey" not in scope)
+                                         or mode not in ("group","available")):
+        raise ValueError("opportunity requires attack or a visitRadius task and group or available")
     if mode in ("group","available"):
         return [scope]
     if mode != "affected" or "event" not in rule:
@@ -76,6 +90,9 @@ def _eligible(scope, event):
 
 
 def _dest(scope, point, origin):
+    if (trip := scope.get("_journey")) and (
+            point not in trip.offered() or all(distance(point, src) <= trip.tolerance for src in origin)):
+        return False
     if "destinations" in scope and point not in scope["destinations"]:
         return False
     return all(distance(point, src) <= scope["radius"] for src in origin)
@@ -101,6 +118,8 @@ def _allows(scope, obj):
 
 def choices(scope, view, *, gaps=None):
     """Map targets to *currently* eligible actors, without ranking tactics."""
+    if "attack" not in scope["actions"]:
+        return {}
     units = scope["units"]
     origins = dict(zip(units, _points(scope, view)))
     seen = entities(view, "entities")

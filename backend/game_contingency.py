@@ -10,12 +10,14 @@ class StrategyWatch:
     separate from the adapter event journal: it can never trigger a write.
     """
 
-    def __init__(self, rt, roles, tools, lifetime, local):
+    def __init__(self, rt, roles, tools, lifetime, local, *, group_seconds=0):
         self.rt, self.lifetime = rt, lifetime
         self.owners = {name for name, role in roles.members.items() if role.controls}
         self.events = set(getattr(tools, "supported_events", ()) or getattr(tools, "wake", ()))
         self.events -= {"handoff", "local-return", "advice"}
         self.rules, self.signal = [], None
+        self.group_seconds = min(group_seconds, lifetime/2)
+        self.deferred = None
         self.cursor = 0
         self.deadline = float("-inf")
         self.brief = (
@@ -34,6 +36,13 @@ class StrategyWatch:
                + getattr(tools, "fact_help", "") if callable(getattr(rt.driver, "facts", None)) else "")
         )
 
+        if self.group_seconds:
+            self.brief += (
+                "\n全局复查关注任务推进和未解问题。没有指定对象的常规 receipt、arrived、joined、left-view"
+                "在全局复查间隔内合并；失败、受击、新接触、对象订阅和事实条件照常即时。"
+                "若确实需要单条即看，在对应的 reviewOn 事件项加 immediate:true。"
+            )
+
     def validate(self, rows, rules):
         if not isinstance(rows, list) or not isinstance(rules, list):
             raise ValueError("contingencies and reviewOn must be arrays")
@@ -43,6 +52,8 @@ class StrategyWatch:
                     or row["owner"] not in self.owners):
                 raise ValueError("expected controller name, situation and suggestion")
         for rule in rules:
+            if self.group_seconds and isinstance(rule, dict) and rule.get("immediate") is True and "event" in rule:
+                rule = {k:v for k,v in rule.items() if k != "immediate"}
             if (not isinstance(rule, dict) or set(rule) not in ({"event"}, {"event", "subject"}, {"event", "subjects"}, {"test"})
                     or ("event" in rule and (not isinstance(rule["event"], str) or rule["event"] not in self.events))):
                 raise ValueError("expected a public event with optional subject or one test")
@@ -53,6 +64,8 @@ class StrategyWatch:
         self.source = report["requestId"]
         self.cursor = cursor
         self.deadline = sample.clock + self.lifetime
+        self.release_at = sample.clock + self.group_seconds
+        self.deferred = None
         self.signal = None
         self.rules = rules
         self.levels = {}
@@ -81,9 +94,25 @@ class StrategyWatch:
         for i, rule in enumerate(self.rules):
             source = {}
             if "event" in rule:
-                event = next((e for e in changes if game_conditions.event_matches(e, rule)), None)
+                matches = (e for e in changes if game_conditions.event_matches(e, rule))
+                event = next(matches, None)
                 if not event:
                     continue
+                if (self.group_seconds and set(rule) == {"event"}
+                        and rule["event"] in ("receipt", "arrived", "joined", "left-view")):
+                    if rule["event"] == "receipt":
+                        failed = next((e for e in changes if e["kind"] == "receipt"
+                                       and e.get("status") not in ("submitted","confirmed","observed")), None)
+                    else:
+                        failed = None
+                    if not failed:
+                        if not self.deferred:
+                            self.deferred = (sample.clock, {
+                                "requestId": self.source, "when": rule, "grouped": True,
+                                "frame": event.get("tick") or sample.tick, "event": event["index"],
+                            })
+                        continue
+                    event = failed
                 source = {"event": event["index"]}
             else:
                 if facts is None:
@@ -101,6 +130,8 @@ class StrategyWatch:
             break
         if not baseline:
             self.cursor = len(self.rt.events)
+            if not self.signal and self.deferred and sample.clock >= self.release_at:
+                self.observed_at, self.signal = self.deferred
 
     def due(self, sample, *, take=False, through=None):
         with self.rt.cv:

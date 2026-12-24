@@ -434,12 +434,38 @@ class Loop:
                 packet["strategyReplies"] = other
             if report:
                 packet["strategy"] = report
+        self.mission_delta(packet)
         hint = self.reply_format()
         if hint:
             packet["replyFormat"] = hint
         self.defer(self.log, "inputs", {"at": time.time(), "input": packet, "image": picture})
         self.inspect = bool(vision and not picture)
         return compact(for_actor(packet, self.wire_state)), paths
+
+    def mission_delta(self, packet):
+        """Actor conversations persist. Only send unchanged detail once per conversation.
+
+        The advisor has already received the complete immutable snapshot.
+        A new conversation or resumed controller always starts with full detail.
+        """
+        data = packet.get("mission")
+        if not data:
+            return
+        last = getattr(self, "mission_before", {})
+        brief = dict(data)
+        for field in ("stage", "unresolved", "offscreen", "totals", "last", "change"):
+            if field in data and last.get(field) == data[field]:
+                brief.pop(field)
+        if "resources" in data:
+            now, old = data["resources"], last.get("resources", {})
+            # now.cash and now.production already carry cash and current queues.
+            delta = {k: now[k] for k in ("offered","roster") if now[k] != old.get(k)}
+            if delta:
+                brief["resources"] = delta
+            else:
+                brief.pop("resources")
+        self.mission_before = data
+        packet["mission"] = brief
 
     def updates(self, origin, cursor, *, kinds=None, owns_progress=None, fast=()):
         """Fresh facts only. Normal delivery still owns the acknowledged cursor."""
