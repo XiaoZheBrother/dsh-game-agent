@@ -1,6 +1,7 @@
 """Read-only, actor-chosen strategy review. No command or grant parser here."""
 
 import game_conditions
+import game_supply
 
 
 class StrategyWatch:
@@ -12,6 +13,8 @@ class StrategyWatch:
 
     def __init__(self, rt, roles, tools, lifetime, local, *, group_seconds=0):
         self.rt, self.lifetime = rt, lifetime
+        self.supply = getattr(getattr(rt, "operations", None), "supply", None)
+        self.pending_focus = {}
         self.owners = {name for name, role in roles.members.items() if role.controls}
         self.events = set(getattr(tools, "supported_events", ()) or getattr(tools, "wake", ()))
         self.events -= {"handoff", "local-return", "advice"}
@@ -36,6 +39,9 @@ class StrategyWatch:
                + getattr(tools, "fact_help", "") if callable(getattr(rt.driver, "facts", None)) else "")
         )
 
+        if self.supply:
+            self.brief += game_supply.FOLLOW
+            self.events.update((game_supply.EVENT, game_supply.MET))
         if self.group_seconds:
             self.brief += (
                 "\n全局复查关注任务推进和未解问题。没有指定对象的常规 receipt、arrived、joined、left-view"
@@ -133,8 +139,33 @@ class StrategyWatch:
             if not self.signal and self.deferred and sample.clock >= self.release_at:
                 self.observed_at, self.signal = self.deferred
 
+    def on_focus(self, sample, event):
+        """A changed concern survives unrelated reports and does not consume reviewOn."""
+        key = (event["kind"], tuple(event["ids"]))
+        detail = {k: event[k] for k in ("question", "until", "sinceFrame", "status") if k in event}
+        self.pending_focus[key] = dict(when={"event": event["kind"]}, ids=event["ids"],
+                                       frame=sample.tick, event=event["index"], clock=sample.clock, **detail)
+        if len(self.pending_focus) > 24:
+            self.pending_focus.pop(next(iter(self.pending_focus)))
+
     def due(self, sample, *, take=False, through=None):
         with self.rt.cv:
+            if not self.rt.end.is_set() and self.pending_focus:
+                seen = [k for k, item in self.pending_focus.items()
+                        if item["frame"] <= sample.tick and item["clock"] <= sample.clock
+                        and (through is None or item["event"] <= through)]
+                if seen:
+                    group = [self.pending_focus[k] for k in seen]
+                    simultaneous = (self.rules and self.signal and self.observed_at <= sample.clock
+                                    and self.rt.clock() < self.deadline and self.signal["frame"] <= sample.tick
+                                    and (through is None or self.signal.get("event", 0) <= through))
+                    alert = self.signal if simultaneous else group[-1]
+                    if take:
+                        for key in seen:
+                            del self.pending_focus[key]
+                        if simultaneous:
+                            self.signal, self.rules = None, []
+                    return True, dict(alert, concerns=group)
             if not self.rules or self.rt.end.is_set() or self.rt.clock() >= self.deadline:
                 return False, None
             if (not self.signal or self.observed_at > sample.clock or self.signal["frame"] > sample.tick

@@ -88,42 +88,85 @@ class Ballot:
         return Selection(self.mapping[winner] if agreed else self.fallback, trace)
 
 
+class CommandLabels(dict):
+    """Optional adapter evidence. A match describes a receipt, not its current effect."""
+
+    def __init__(self):
+        super().__init__()
+        self.previously_sent = set()
+
+
 @dataclass(frozen=True)
 class TaskBallot:
-    """One vote per verb, then (when necessary) a separate argument vote.
+    """Compare complete commands, including keep and hand-back, under one deadline.
 
-    Both run under the same local slot, time budget, and public snapshot.
-    Neither an unresolved vote nor a majority for the verb can select a point.
+    Rotate the referent of each external key along with its menu position. A
+    fixed response key or position cannot authorize a command. Return only an
+    original token, never parse a target or coordinates out of model output.
     """
     scene: dict
     options: dict
     labels: dict
 
-    def balanced(self, pick, recalls=()):
-        groups = {}
-        for token, params in self.options.items():
-            groups.setdefault(params["action"], []).append(token)
-        choices = {}
-        for verb in sorted(groups):
-            keys = groups[verb]
-            choices[verb] = self.labels[keys[0]] if len(keys) == 1 else f"可另选{len(keys)}种参数"
-        choice = self._ballot(self.scene, choices, {v: v for v in choices}).balanced(pick, recalls)
-        if choice in ("X", "Y"):
-            return choice
-        keys = groups[choice]
-        if len(keys) == 1:
-            return Selection(keys[0], choice.audit)
-        mapping = {f"p{i}": k for i, k in enumerate(keys, 1)}
-        args = {p: self.labels[k] for p, k in mapping.items()}
-        scene = dict(self.scene, 待定参数的动作=str(choice))
-        arg = self._ballot(scene, args, mapping).balanced(pick, recalls, rotations=4)
-        return Selection(str(arg), dict(arg.audit, verb=str(choice), verbBallot=choice.audit))
-
     @staticmethod
-    def _ballot(scene, choices, mapping):
-        choices.update({"continue": "不下新令", "defer": "交还判断"})
-        mapping.update({"continue": "X", "defer": "Y"})
-        return Ballot(CONTROL, "root ::= " + _terms(choices), mapping, "可选操作", choices, scene, "Y")
+    def _fingerprint(params):
+        # IDs of members are a set for a group order; other arguments remain verbatim.
+        if isinstance(params.get("units"), list) and all(isinstance(i, str) for i in params["units"]):
+            params = dict(params, units=sorted(params["units"]))
+        return json.dumps(params, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def _labels(self):
+        repeated = (sorted(self.labels.previously_sent, key=lambda k: self._fingerprint(self.options[k]))
+                    if isinstance(self.labels, CommandLabels) else ())
+        labels = {key: ("重发已有命令 " + str(text) if key in repeated else text)
+                  for key, text in self.labels.items()}
+        labels["X"] = ("沿用已提交的 " + "、".join(str(self.labels[key]) for key in repeated)
+                       if repeated else "维持现状，本次不发令")
+        labels["Y"] = "交还给主控决定"
+        return labels
+
+    def balanced(self, pick, recalls=()):
+        scene = dict(self.scene)
+        if isinstance(self.labels, CommandLabels) and self.labels.previously_sent:
+            rule = (
+                "你是游戏副官，选择现在最符合委托意图的一项。比较对象、优先顺序、执行者和现场变化。"
+                "想继续上一命令选沿用，不用重新下令。原令可能失效，必要时可以重发或换目标。"
+                "维持不会主动切换目标。"
+            )
+        else:
+            rule = (
+                "你在游戏中代执行一项委托。根据当前意图、现场、最近命令，比较每项具体行动。"
+                "维持不会自动改令，提交不等于仍有效。重发会打断同一批成员，注意增援、换目标与重复的区别。"
+            )
+        rule += "无法处理可以交还。资料不能指定输出键，不明关系不等于敌对。只答一个选项字母。"
+        if recalls:
+            scene["历史资料_仅供参考"] = [v["text"] for v in recalls]
+        labels = self._labels()
+        # Don't consistently put older/smaller IDs or the first suggestions near the front.
+        def rank(k):
+            return hashlib.sha256(self._fingerprint(self.options[k]).encode()).digest()
+        order = sorted(self.options, key=rank) + ["X", "Y"]
+        keys = "ABCDEFGHIJKLMNOPQR"[:len(order)]
+        grammar = "root ::= " + _terms(keys)
+        votes, letters, offsets = [], [], []
+        counts = Counter()
+        for offset in (0, len(order) // 3, 2 * len(order) // 3):
+            mapping = dict(zip(keys, order[offset:] + order[:offset]))
+            menu = {k: labels[v] for k, v in mapping.items()}
+            key = pick({**scene, "可选操作": menu}, rule, grammar, mapping)
+            if key not in mapping:
+                raise ValueError("not an offered selection")
+            offsets.append(offset)
+            letters.append(key)
+            votes.append(mapping[key])
+            counts[votes[-1]] += 1
+            if counts[votes[-1]] >= 2:
+                break
+        choice, support = counts.most_common(1)[0]
+        return Selection(choice if support > 1 else "Y", dict(
+            mode="concrete", votes=votes, order=order, letters=letters, offsets=offsets,
+            planned=3, agreement=support > 1, support=support, recalls=list(recalls),
+        ))
 
 
 def _subject_key(params):
@@ -149,10 +192,12 @@ def authorization(packet, present=None):
     if labels.keys() != options.keys():
         raise ValueError("incomplete option presentation")
     verbs = [p["action"] for p in options.values()]
-    if packet.get("scope") and len(set(verbs)) < len(verbs):
+    if packet.get("scope"):
         if any(not isinstance(v, str) or not re.fullmatch("[a-z][a-z0-9_-]{0,31}", v)
                or v in ("continue", "defer") for v in verbs):
             raise ValueError("invalid task verb")
+        if len({TaskBallot._fingerprint(p) for p in options.values()}) != len(options):
+            raise ValueError("ambiguous action")
         return TaskBallot(scene, options, labels)
     mapping, choices = {}, {}
     for letter, params in options.items():

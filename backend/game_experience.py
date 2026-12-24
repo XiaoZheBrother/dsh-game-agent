@@ -49,7 +49,8 @@ class GameExperience:
         with closing(sqlite3.connect(self.database)) as db:
             rows=db.execute("""SELECT lesson,source,verdict,data FROM game_experience_versions
                 WHERE game=? ORDER BY rowid DESC""",(game,)).fetchall()
-        found=[];seen=set()
+        found = []
+        seen = set()
         viewers={}
         if include_viewers and any(str(lesson).startswith('viewer-') for lesson,*_ in rows):
             from pathlib import Path
@@ -58,14 +59,18 @@ class GameExperience:
             if path.name=='character.sqlite3' and path.parent.name=='feiyu-runtime':
                 viewers={r['id']:r for r in read_lessons(game,home=path.parent.parent,cues=tags,limit=10000)}
         for lesson,source,verdict,raw in rows:
-            # Run-specific cooperation reviews have their own mode/model-scoped reader.
-            if str(lesson).startswith('cooperation-note-'):continue
-            if lesson in seen:continue
+            # Cooperation reviews and strategic priors have their own scoped readers.
+            if str(lesson).startswith(('cooperation-note-', 'strategic-prior-')):
+                continue
+            if lesson in seen:
+                continue
             seen.add(lesson)
-            if verdict=='retire':continue
+            if verdict == 'retire':
+                continue
             if str(lesson).startswith('viewer-'):
                 vetted=viewers.get(lesson)
-                if not vetted or vetted['source']!=source:continue
+                if not vetted or vetted['source'] != source:
+                    continue
                 card={**vetted['card'],'verdict':verdict,'trusted':False,'instruction':False}
             else:
                 card=json.loads(raw)

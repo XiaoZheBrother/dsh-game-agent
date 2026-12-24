@@ -2,6 +2,7 @@
 
 import json
 import threading
+from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace as NS
 
@@ -15,10 +16,16 @@ from test_realtime_delivery import Table, eventually, frame
 
 
 @pytest.fixture()
-def table(tmp_path):
+def table(tmp_path, request):
     calls, log, clock, answers = [], [], [100.0], []
     game = Table()
     game.supported_events = {"change", "damage"}
+    if getattr(request, "param", None) == "observe":
+        game.operation_facts = lambda world: dict(
+            lanes={"1": ["berry"]}, members={}, cash=world["frame"], active={},
+            supply={"mode": "possible", "links": {"orchard": {"trees": 1, "pickers": 0}}},
+        )
+        game.supported_events.update(("focus-met", "supply-review", "advice"))
     game.facts = lambda s: {"counter": s.tick, "present": bool(s.world.get("visible"))}
     rt = Runtime(game, lambda n, r: log.append((n, r)), clock=lambda: clock[0])
 
@@ -195,3 +202,87 @@ def test_invalid_advice_never_arms_an_action_or_a_timer(table, bad):
     t.observe()
     eventually(lambda: any(n == "strategy" and r["status"] == "error" for n, r in t.log))
     assert not t.rt.by_id and not t.a.current(t.rt.latest)
+
+
+@pytest.mark.parametrize("table", ["observe"], indirect=True)
+def test_strategy_gets_condition_and_supply_edges_once_alongside_a_public_event(table):
+    t = table
+    target = dict(id="observation", question="ready?", until={"path": ["cash"], "gte": 2})
+    t.answers.append(dict(goal="decide what to do", reviewOn=[{"event": "damage"}], follow=[target]))
+    t.observe()
+    eventually(lambda: t.a.current(t.rt.latest))
+    assert t.rt.operations.supply.follow
+    t.rt.emit("damage", tick=2)
+    t.clock[0] += 60
+    s = t.update(2)
+    ticket = t.rt.operations.read(s)["supply"]["open"][0]["id"]
+    t.answers.append(dict(goal="leave it", dismiss=[{"id":ticket,"reason":"not relevant now"}]))
+    _, pending = t.rt.strategy_watch.due(s)
+    assert pending["when"] == {"event": "damage"}
+    assert [n["when"]["event"] for n in pending["concerns"]] == ["supply-review", "focus-met"]
+    assert pending["concerns"][-1]["question"] == target["question"]
+    t.observe()
+    eventually(lambda: t.a.current(t.rt.latest)["frame"] == 2)
+    assert t.calls[-1]["reviewFor"] == pending
+    s = t.update(3)
+    assert "open" not in t.rt.operations.read(s)["supply"]
+    assert not t.rt.strategy_watch.due(s)[1]
+    assert not t.rt.by_id
+
+
+@pytest.mark.parametrize("table", ["observe"], indirect=True)
+def test_delayed_observations_coalesce_and_no_superseded_adoption(table):
+    t = table
+    started, release = threading.Event(), threading.Event()
+    prior = t.a.actor.run
+
+    def blocked(*args):
+        started.set()
+        release.wait(2)
+        return prior(*args)
+
+    t.a.actor.run = blocked
+    def cond(name, val):
+        return dict(id=name, question="?", until={"path":["cash"],"gte":val})
+
+    t.answers.append(dict(goal="stale", follow=[cond("wrong", 7)]))
+    t.rt.operations.supply.adopt(dict(follow=[cond("second", 2), cond("third", 3)]), set(), 1)
+    t.observe()
+    assert started.wait(1)
+    for i in [2, 3]:
+        t.update(i)
+        t.observe()
+    t.a.ask({"method":"consult","params":{"question":"something else"}}, 4)
+    release.set()
+    eventually(lambda: len(t.calls) == 3)
+    assert t.calls[1]["kind"] == "consult"
+    assert [row["ids"] for row in t.calls[-1]["reviewFor"]["concerns"]] == [["second"], ["third"]]
+    assert not t.rt.operations.supply.follow and not t.rt.by_id
+
+
+def test_focus_after_review_cannot_erase_the_latched_strategic_signal():
+    from game_advisor import _coalesce
+    hit = dict(requestId="review-one", frame=2, event=20, when={"event": "damage"})
+    met = dict(frame=3, event=21, when={"event": "focus-met"}, ids=["question"])
+    signal = dict(met, concerns=[met])
+    expected = dict(hit, concerns=[met])
+    assert _coalesce(hit, signal) == _coalesce(signal, hit) == expected
+    assert _coalesce(expected, signal) == expected
+
+
+@pytest.mark.parametrize("table", ["observe"], indirect=True)
+@pytest.mark.parametrize("event", ["focus-met", "supply-review", "advice"])
+def test_no_reader_can_wake_a_command_or_cancel_one(table, event):
+    t = table
+    t.primary.watch.validate({"stopOn": [event]})
+    if event != "advice":
+        t.a.watch.validate([], [{"event": event}])
+    for item in ({"when": {"event":event}}, {"stopOn":[event]}):
+        spec = dict(method="roll", params={}, **item)
+        with pytest.raises(ValueError, match="wake event"):
+            t.primary.executable_steps([deepcopy(spec)])
+        with pytest.raises(ValueError, match="wake event"):
+            t.rt.enqueue("1.1", spec, t.rt.latest)
+    with pytest.raises(ValueError, match="wake event"):
+        t.rt.enqueue("1.1", dict(method="roll", params={}, cancelOn=[event]), t.rt.latest)
+    assert not t.rt.by_id

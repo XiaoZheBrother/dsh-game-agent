@@ -87,12 +87,40 @@ python backend/ra2_campaign.py --skill "D:/my-ra2/.agents/skills/ra2-battle-cont
 - 显式选择 `mode: "available"` 后，副官可调度名单里仍可见且可控的成员。攻击候选按目标筛选半径内成员。失去控制的成员不会自动补回。可用 `targetTypes` 再限制攻击对象类型。只有引擎确认的可见敌人才进入任务攻击候选。
 - 持续托管用 `when: {"event":"opportunity"}`，可附 `test`。红警适配器要求允许攻击，使用默认分组或可用子集。首次已有目标、目标或可行动成员变化时交给副官。相同状态不定时重发。加 `exceptionsOnly: true` 可让副官接住已覆盖的普通接触，保留主动订阅、受损、失败和交还通知。副官交还后该任务结束。操作者可随时撤回。
 - `tasks` 的 `do`、`options` 和 `scope` 均可用 `lifetime: "session"` 替代 `durationMs`，由操作者指定 `uses` 次数上限，跨命令累计，无需定时重写。仅 `opportunity` 配合 `scope` 的本局托管可省略 `uses`。普通 `delegate` 仍需时长和次数。
-- 用不同的 `id` 托管不同的名单，同名重授可换人。到期、撤回、失去全部控制或会话结束后失效，重连不继承。Qwen 选择交还时，`opportunity` 托管结束，普通事件或条件任务只交回本次判断。红警可在 `when` 加 `reconsiderOn: ["damage"]` 让可行动成员受击时重判。攻击可按 `scope.targetKinds` 限类别、按 `targetTypes` 限型号，同时指定取交集。`filterGap` 只报告被过滤的可见型号。
+- 用不同的 `id` 托管不同的名单，同名重授可换人。到期、撤回、失去全部控制或会话结束后失效，重连不继承。本地副官明确交还时，`opportunity` 托管结束，普通事件或条件任务只交回本次判断。红警可在 `when` 加 `reconsiderOn: ["damage"]` 让可行动成员受击时重判。攻击可按 `scope.targetKinds` 限类别、按 `targetTypes` 限型号，同时指定取交集。`filterGap` 只报告被过滤的可见型号。
 - 同一操作者的 `do` 预案触发时，冲突且尚未开始写入的持续托管命令先让位。收到提交回执后，默认交还涉及的成员，全组授权则整组交还。未发送时保留权限，等下一次观测再判断。操作者可以看到回执后重新授权，也可在托管的 `when` 里指定 `"afterDirect":"continue"` 保留原来的权限。适配器通过 `yield_scope` 将提交对象映射回原授权，不能借此扩大成员范围。
 - 多线态势见 `operations`。前线、基地和战略可以同时查看在制项、连续空闲时间、现金变化、近期增减，以及依据本局观测估算的生产和直达耗时。离册不等于阵亡，直达耗时没有计算绕路。基地可收到 `capacity-open` 和 `capacity-loss` 通知，自行决定生产、留资或等待。
 - `local-advice.jsonl` 的 `shadow` 记录只读建议、参数和当时公开状态的核对结果，不进入操作队列。局后 `应变复盘证据.json` 按同一对象对齐建议、操作者输入、提交回执和离开名册的时间。没有新命令可能是继续原计划，不能据此推断阵亡或本可获救。
 - 操作者能从 `localControl.paceMs` 看到本局各阶段的耗时和样本数。用操作编号关联 `team-effects.jsonl` 中同一对象的前后状态与 `game-checks.jsonl` 中预期的核验结果。回执只确认提交，失去视野或后续换令时不能据此判定效果。
 - 启用 `--local-experience` 并用 `--local-model-id` 标明实际使用的本地模型和量化版本，才能跨局保留协作经验。操作者可在局后用 `teamwork` 留下判断。同一游戏、模式和模型组合下，后续对局可按 `topic=cooperation` 查阅带来源的记录。历史判断仅供参考，每局都需要重新授权。
+
+### 供给、复核与任务分权
+
+启用事件驱动的分工模式后，`operations.supply` 分开显示可生产项、在册环节和可观测的余额变化。缺测保留为未知。采集设施已建好、采集者在场、余额多次回升分别核对。有限资金、外部增援和无生产能力的局面不套用持续采集经验。已配置分工的用户沿用原模型配置即可，显式传 `--crew` 时需同时指定 `--model` 和 `--strategy-model`。
+
+- 持续缺环会产生 `supply-review`。战略角色可在 `follow` 中留下 `{id,question,until}`，条件按最新公开事实核对。省略保持，数组整体替换，空数组结束。已满足时用 `focus-met` 唤醒。对已读的问题可用 `dismiss:[{id,reason}]` 结束本次关注。上述提醒和 `advice` 仅可用于唤醒，不能触发或取消指令。
+- 配合 `--local-advice-port`、`--local-experience` 和已有共用经验库，角色按现场优先读到适用的起始经验。每条每个角色在本局仅自动展示一次。可用 `recall(topic="principles")` 查来源，优先级只决定排列。原生结算后可选 `principleReviews`，按对应两帧证据保留、修订或停用。修订追加版本，停用后不会自动重建，旧局不能改写新版本。
+- 加 `--local-delegation` 只开放授权工具。操作者可在 `tasks` 的 `scope` 旁加 `autonomy`，用 `actions` 限定允许直接执行的动作，用 `maxChoices` 限定候选规模，或用 `executeIf` 指定执行条件。`maxChoices:0` 仅提建议。没有委托就没有操作权。移动任务还可在 `scope.reference` 给出测距坐标，它不增加可选坐标。
+- 副官比较具体选项、维持和交还。轮换位置后没有一致意见时，本次交回讨论。日志中的 `consult` 没有执行，`selected` 也不证明已经生效。旧记录的 `qwen-mission` 是任务通道名称，实际模型看 `--local-model-id` 和本地服务加载记录。
+
+### 用以前的局面离线比较
+
+在 `backend` 下将历史 `local-control.jsonl` 交给 `game_ballot_replay.captures`。向 `replay` 传入隔离的本机 `LocalChoice.choose_authorized`，不启动游戏，也不连接日常任务。按模型各读一次同一份记录。
+
+```python
+from game_ballot_replay import captures, replay
+
+for row in replay(captures(log_path), chooser.choose_authorized, labels=labels):
+    print(row["session"], row["question"], row["outcome"], row["aligned"])
+```
+
+`labels` 可省略，或按 `(session, question)` 提供提前核对过的可接受选项集合。无法判分时保留空值。每次只传当时的候选包，后续现场仍以原记录为准。使用干净的离线选择器，避免将今天的记忆带回过去。离线结果仅用于比较意图理解和耗时，不能推算通关时间或战损。
+
+可选的 `--local-benchmark 文件.json` 与 `--local-delegation --local-model-id` 一起使用。仅主控和战略角色在开局读取一次离线统计。游戏、模式、模型标签、插件摘要不符或含有多余字段时，忽略统计并记录错误。模型标签由启动方提供，需自行核对服务加载的权重。这个选项不启动模型，也不授予操作权。
+
+统计文件填写 `game`、`mode`、`label`、`digest`（`game_entry.identity()` 的摘要）、`source`（证据 SHA-256）、`samples`、`p50`、`p90`（整数毫秒）、`extraDeviceLosses`（额外测试中的设备丢失次数）和 `scores`。每项得分用 `[符合次数,样本数]`，具体项目见 `game_ballot_replay.MEASURES`。仅用可信本地实验数据，不附加自然语言、具体打法或控制指令。
+
+其他游戏可用自己的适配器提供 `operation_facts`、动作展示与权限检查，再给 `game_principles.Principles` 传入相应领域的经验条目和条件函数。任务授权、经验修订和离线核对都不依赖特定单位或关卡。
 
 ## 控制台、战役和遭遇战
 

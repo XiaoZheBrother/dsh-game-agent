@@ -421,6 +421,8 @@ class Loop:
         packet = self.prepare_packet(packet, sample)
         if campaign := getattr(self.tools, "campaign_memory", None):
             campaign.attach(packet.get("role","front"),sample,packet)
+        if principles := getattr(self.tools, "principles", None):
+            principles.attach(packet.get("role", "front"), sample, packet)
         if self.advisor:
             # The advisory thread must see a self-contained snapshot even if
             # a sidebar or other fact was omitted from the incremental update.
@@ -684,8 +686,7 @@ class Loop:
                     item["afterArrival"] = True
                 item["after"] = "previous"
             rule = item.get("when") or {}
-            if rule.get("event") in ("handoff","local-return") or any(k in ("handoff","local-return") for k in item.get("cancelOn", ())):
-                raise ValueError("directed handoff is only a wake event")
+            game_conditions.check_write_events(item)
             if "event" in rule:
                 event = rule["event"]
                 if not isinstance(event, str) or not event.strip() or (supported and event not in supported):

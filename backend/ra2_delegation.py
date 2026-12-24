@@ -4,7 +4,8 @@ from copy import deepcopy
 import ra2_mission
 import game_mandate
 from game_control import Subject
-from ra2_attention import entities, Priorities
+from game_local_ballot import CommandLabels
+from ra2_attention import entities, distance, Priorities
 from ra2_travel import cell
 
 VERBS = {"move", "attack-move", "attack", "scatter", "stop", "guard", "deploy"}
@@ -12,6 +13,39 @@ LABELS = {
     "move": "移动到", "attack-move": "攻击移动到", "attack": "攻击对象",
     "scatter": "散开", "stop": "停下", "guard": "警戒", "deploy": "部署",
 }
+
+# Display terms only. Retain engine IDs, including unfamiliar and modded types.
+NAMES = {
+    "DEST": "驱逐舰", "CDEST": "驱逐舰", "AEGIS": "神盾巡洋舰", "CARRIER": "航母",
+    "HORNET": "舰载机", "ASW": "反潜机", "GAYARD": "盟军船厂", "NAYARD": "苏军船厂",
+    "DRED": "无畏舰", "SUB": "潜艇", "HYD": "海蝎", "DLPH": "海豚", "SQD": "乌贼",
+    "MTNK": "灰熊坦克", "HTNK": "犀牛坦克", "HARV": "武装矿车", "CMIN": "超时空矿车",
+}
+
+
+def _choice_label(view, cmd, previous):
+    who = set(cmd["units"])
+    text = LABELS[cmd["action"]]
+    if "cell" in cmd:
+        text += _point(cmd["cell"])
+    if target := cmd.get("target"):
+        obj = view["visible"][target]
+        text += f"{NAMES.get(obj['type'], '')}{obj['type']}#{target}"
+        dest = obj["cell"]
+        locs = [view["mine"][i]["cell"] for i in who]
+        if dest and locs and all(locs):
+            gaps = [distance(dest, pos) for pos in locs]
+            text += f" 格距{min(gaps)}" + (f"~{max(gaps)}" if max(gaps) != min(gaps) else "")
+    if who != set(view["mine"]):
+        text += "，执行者 " + ",".join(cmd["units"])
+    matching = {
+        uid for entry in previous if entry["order"].get("status") in {"submitted", "confirmed"}
+        and all(entry["order"].get(k) == cmd.get(k) for k in ("target", "cell", "action"))
+        for uid in entry["actors"] if uid in who
+    }
+    if matching and matching != who:
+        text += f"（其中{len(who)-len(matching)}名成员未见同令记录）"
+    return text, bool(matching) and matching == who
 
 
 def _point(position):
@@ -51,8 +85,20 @@ def present(packet):
         facts["已满足条件"] = event["test"]
     if set(event.get("ids", ())) != set(mine):
         facts["触发对象"] = event.get("ids", [])
-    labels = {}
+    reference = packet.get("scope", {}).get("reference")
+    if reference is not None:
+        facts["测距参照点"] = _point(reference)
+        facts["当前距参照点格数"] = {u: distance(o["cell"], reference)
+                                     for u, o in view["mine"].items() if o.get("cell")}
+    labels = CommandLabels()
     for key, cmd in options.items():
+        if packet.get("scope"):
+            labels[key], same = _choice_label(view, cmd, packet.get("lastOrders", ()))
+            if reference is not None and "cell" in cmd:
+                labels[key] += f" 距参照点{distance(cmd['cell'], reference)}格"
+            if same:
+                labels.previously_sent.add(key)
+            continue
         label = LABELS[cmd["action"]]
         if "cell" in cmd:
             label += _point(cmd["cell"])

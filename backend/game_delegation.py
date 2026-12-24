@@ -20,7 +20,7 @@ import game_dispatch
 import game_mandate
 import game_task_rules
 
-HELP = """本局多一种可选工具。你仍是操作负责人，本地 Qwen 默认只建议。你可以自主授予、收回有限操作权，或一直不授。只有你在答复顶层明确提交 delegate 或 tasks 才能登记。delegate 是数组，可与 steps 一起提交。每项都写 id(自取短名)、when、durationMs(从登记起的有效毫秒)、uses(最多提交几次)、options(允许的动作列表)，可加 intent 表达判断意图。when 用 event 和可选 subject，或用 test(由不成立变为成立，登记时已成立也算)，也可同时指定事件与 test。每次匹配，本地可选其中一个提交、放弃或交回。与受托操作冲突的新直令优先，直令之间仍按原队列调度。localControl 显示仍有效的范围和近期结果。顶层 revoke:[授权名] 收回，["*"] 全收回；同名重授替代旧授权。撤回影响尚未提交的操作。仅限本局，恢复连接后不自动恢复授权。"""
+HELP = """本局多一种可选工具。你仍是操作负责人，本地副官 默认只建议。你可以自主授予、收回有限操作权，或一直不授。只有你在答复顶层明确提交 delegate 或 tasks 才能登记。delegate 是数组，可与 steps 一起提交。每项都写 id(自取短名)、when、durationMs(从登记起的有效毫秒)、uses(最多提交几次)、options(允许的动作列表)，可加 intent 表达判断意图。when 用 event 和可选 subject，或用 test(由不成立变为成立，登记时已成立也算)，也可同时指定事件与 test。每次匹配，本地可选其中一个提交、放弃或交回。与受托操作冲突的新直令优先，直令之间仍按原队列调度。localControl 显示仍有效的范围和近期结果。顶层 revoke:[授权名] 收回，["*"] 全收回；同名重授替代旧授权。撤回影响尚未提交的操作。仅限本局，恢复连接后不自动恢复授权。"""
 HELP += (
     "\nwhen.subjects 可替代单个 subject，按指定 ID 中任一对象触发，仅传递命中的 ID。"
     "触发范围不改变 options 里的执行者。interruptRoute 默认 false；为 true 时，你允许本地应变"
@@ -87,6 +87,8 @@ class Inquiry:
     serial: int
     invalid: set = field(default_factory=set)
     before: object = None
+    consult: str | None = None
+    opportunities: dict | None = None
 
 
 class Delegation:
@@ -107,7 +109,7 @@ class Delegation:
         # The same concise contract survives compaction and in-flight updates.
         # No suggested use, preferred action, expiry or scenario-specific cue.
         self.menu = (
-            "顶层可选 delegate:[{id,when,durationMs,uses,options,intent?,interruptRoute?}] 本地 Qwen 可择一、放弃或交回。"
+            "顶层可选 delegate:[{id,when,durationMs,uses,options,intent?,interruptRoute?}] 本地副官 可择一、放弃或交回。"
             "when 用 {event,subject?,test?} 或 {test}，单个 subject 可换 subjects 数组。"
             "interruptRoute:true 允许中断同成员未发的后续路点，默认不打断。revoke:[id] 撤回，[\"*\"] 全收回。"
             + getattr(adapter, "option_format", "")
@@ -164,7 +166,8 @@ class Delegation:
         self.board.log("local-control", row)
         self.cooperation.record(row)
         self.history.append(
-            {k: row[k] for k in ("id", "grantStep", "via", "status", "frame", "key", "choice", "reason") if k in row}
+            {k: row[k] for k in ("id", "grantStep", "via", "status", "frame", "key", "choice",
+                                  "reason", "suggestion", "sourceFrame", "question") if k in row}
         )
         if notice and not self.rt.end.is_set():
             self.rt.emit("local-return", to=p.owner, grant=p.name, tick=self.rt.latest.tick, status=status)
@@ -222,7 +225,7 @@ class Delegation:
                                 gap.update(inspect(binding, self.rt.latest))
                         if gap:
                             entry["filterGap"] = gap
-            view = dict(active=active, recent=list(self.history), **self.cooperation.view())
+            view = dict(active=active, recent=deepcopy(list(self.history)), **self.cooperation.view())
             if self.checks.recent:
                 view["checks"] = list(self.checks.recent)
             return view
@@ -255,6 +258,7 @@ class Delegation:
         rule = spec.get("when")
         if not isinstance(rule, dict) or not rule:
             raise ValueError("delegate.when requires a public event or test")
+        game_conditions.check_write_events(spec)
         monitor = game_mandate.Monitor.from_rule(rule, mission, self.adapter)
         # Repeated event/condition work always needs a finite submission budget.
         # Only the opportunity monitor tracks which choices have already been handled.
@@ -442,6 +446,7 @@ class Delegation:
         p.dropped.update(lost)
         q = p.inquiry
         if q:
+            self._limits(q, sample)
             level = self._condition(p, sample)
             for letter in q.commands:
                 if not level or not self._eligible(q, letter, sample):
@@ -511,6 +516,8 @@ class Delegation:
             if not game_task_rules.ended(p.spec, self.rt.driver, current, events):
                 if p.via == "qwen-mission" and not self._eligible(p.inquiry, source["choice"], current):
                     return "task scope changed"
+                if p.via == "qwen-mission":
+                    return self._limits(p.inquiry, current, source["choice"])
                 return None
             reason = "until"
         except (ValueError, KeyError, AttributeError, IndexError, TypeError, OverflowError):
@@ -584,6 +591,43 @@ class Delegation:
                     and self.adapter.within_scope(p.bindings[n], command, q.event, sample)
                 )))
 
+    def _same_menu(self, q, sample):
+        """Compare bindings and complete commands, not just the chosen target or a count."""
+        if sample is q.sample:
+            return True
+        p = q.permit
+        expected = [(i, cmd) for i, cmd, _ in q.commands.values()]
+        try:
+            if q.opportunities is not None and q.opportunities != self._opportunities(p, sample):
+                return False
+            for n, binding in enumerate(p.bindings):
+                if n in p.dropped:
+                    continue
+                for cmd in self.adapter.expand_scope(deepcopy(binding), q.event, sample, q.before):
+                    expected.remove((n, cmd))
+            return not expected
+        except (AttributeError, KeyError, TypeError, IndexError, ValueError, RuntimeError, OverflowError):
+            return False
+
+    def _limits(self, q, sample, letter=None):
+        """Apply only actor-defined restrictions, sticky for the life of this one ballot."""
+        policy = q.permit.spec.get("autonomy")
+        if not policy:
+            return None
+        if not q.consult:
+            if len(q.commands) > policy.get("maxChoices", len(q.commands)):
+                q.consult = "choice-limit"
+            elif "maxChoices" in policy and not self._same_menu(q, sample):
+                q.consult = "changed-options"
+            else:
+                q.consult = game_task_rules.execution_limit(policy, self.rt.driver, sample)
+        if q.consult and q.permit.monitor:
+            q.permit.monitor.handled = frozenset()
+        if not q.consult and letter and "actions" in policy:
+            if q.commands[letter][1]["params"].get("action") not in policy["actions"]:
+                return "consult-action"
+        return q.consult
+
     def _offer(self, p, sample, event, before=None):
         if "subject" in p.spec["when"]:
             event = dict(event, ids=[str(p.spec["when"]["subject"])])
@@ -625,8 +669,15 @@ class Delegation:
             before=before,
         )
         p.inquiry = q
+        if "maxChoices" in p.spec.get("autonomy", {}) and p.monitor:
+            q.opportunities = deepcopy(p.monitor.current)
+        self._limits(q, sample)
         if p.monitor:
-            p.monitor.handled = frozenset(self.adapter.covered(q)) if hasattr(self.adapter, "covered") else frozenset()
+            allowed = p.spec.get("autonomy", {}).get("actions")
+            all_allowed = allowed is None or all(cmd["params"].get("action") in allowed
+                                                  for _, cmd, _ in q.commands.values())
+            p.monitor.handled = (frozenset(self.adapter.covered(q))
+                                 if not q.consult and all_allowed and hasattr(self.adapter, "covered") else frozenset())
         self._log(p, "offered", question=q.serial, event=event)
         if p.via == "direct-task":
             try:
@@ -701,6 +752,8 @@ class Delegation:
             return reason
         if not self._eligible(q, letter, self.rt.latest):
             return "invalid-scope"
+        if yielding is None and (reason := self._limits(q, self.rt.latest, letter)):
+            return reason
         if any(self.changes.get(k) != q.changes[k] for k in claims):
             return "direct-order"
         for job in [*self.rt.pending, self.rt.active]:
@@ -726,18 +779,25 @@ class Delegation:
 
     def _settle(self, q, selected, packet, ms):
         p, rt = q.permit, self.rt
-        extra = dict(question=q.serial, choice=selected, packet=packet, elapsedMs=ms, sourceFrame=q.sample.tick)
+        extra = dict(question=q.serial, choice=selected, packet=packet, elapsedMs=ms,
+                     session=q.sample.session, sourceFrame=q.sample.tick)
         if hasattr(selected, "audit"):
             extra["ballot"] = selected.audit
             selected = str(selected)
         # A handback only takes rights away. It survives a changed battlefield
         # or a late ballot, but cannot affect a replacement with the same ID.
-        if selected == "Y" and p.monitor and self.active.get(p.name) is p and p.inquiry is q:
+        split = extra.get("ballot", {}).get("agreement") is False and p.via == "qwen-mission"
+        if selected == "Y" and not split and p.monitor and self.active.get(p.name) is p and p.inquiry is q:
             self._log(p, "returned", notice=True, **extra)
             self._drop(p, "handed-back")
             return
         if reason := self._stale(q):
             self._log(p, "ignored", reason=reason, **extra)
+            return
+        if split:
+            if p.monitor:
+                p.monitor.handled = frozenset()
+            self._log(p, "consult", reason="no-agreement", notice=True, **extra)
             return
         if selected in ("X", "Y"):
             self._log(p, "pass" if selected == "X" else "returned", notice=selected == "Y", **extra)
@@ -750,6 +810,12 @@ class Delegation:
             self._log(p, "ignored", reason=reason, notice=True, **extra)
             return
         n, request, _ = entry
+        if reason := self._limits(q, rt.latest, selected):
+            if p.monitor:
+                p.monitor.handled = frozenset()
+            self._log(p, "consult", reason=reason, notice=True,
+                      suggestion=deepcopy(request["params"]), **extra)
+            return
         source = dict(id=p.name, via=p.via, grantStep=p.step, question=q.serial, option=n + 1, trigger=q.event.get("index"))
         if p.via == "qwen-mission":
             source["choice"] = selected
@@ -812,7 +878,20 @@ class Delegation:
             if (p.monitor and job.receipt.get("status") in ("submitted", "confirmed")
                     and (ack := getattr(self.adapter, "submitted_scope", None))):
                 ack(p.bindings[source["option"]-1], job)
-            self.checks.arm(self, p, job, source)
+            # Reserve one use at enqueue. Only a definitely unsent command stopped
+            # by this grant's own limits can return its reservation to the same grant.
+            q = p.inquiry
+            if (q and q.consult and job.receipt.get("status") == "not-sent"
+                    and job.receipt.get("reason") == q.consult and not self._stale(q)
+                    and self._eligible(q, source["choice"], self.rt.latest)
+                    and q.permit is p and q.serial == source["question"]
+                    and job.withdrawn in (None, "", q.consult)):
+                p.used -= 1
+                self._log(p, "consult", reason=q.consult, notice=True, key=job.key, question=q.serial,
+                          choice=source["choice"], sourceFrame=q.sample.tick,
+                          suggestion=deepcopy(q.commands[source["choice"]][1]["params"]))
+            else:
+                self.checks.arm(self, p, job, source)
             if p.monitor and job.receipt.get("status") not in {"submitted","confirmed"}:
                 p.monitor.handled = frozenset()
             p.key = None
@@ -883,6 +962,7 @@ class Delegation:
                     "failed",
                     question=q.serial,
                     packet=packet,
+                    session=q.sample.session, sourceFrame=q.sample.tick,
                     reason=type(exc).__name__,
                     notice=self.active.get(p.name) is p,
                 )

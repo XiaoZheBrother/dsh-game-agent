@@ -34,12 +34,16 @@ def menu(scope_help=None):
         '每项都需独立的 intent，包括 do。限次预案可用 lifetime:"session" 替换 durationMs，保留 uses。'
         "无需定时续写，次数用完、收回或本局结束后失效，重连不继承。可与 steps 同交。"
         "针对当前任务自己决定是否提前安排应变、谁负责、何时调整。"
-        "do 为你确定的单个动作参数，命中直接执行；options 数组只授权 Qwen 在这些动作中判断，亦可不动或交还。"
+        "do 为你确定的单个动作参数，命中直接执行；options 数组只授权本地副官在这些动作中判断，亦可不动或交还。"
         "普通任务交还仅针对当次判断，按新事件或条件上升沿再触发。新直令优先，原任务仍在。"
         "until 为提前结束条件。同名替换成功才覆盖原授权。"
         "希望替换失败也终止原授权，可同时用 revoke 收回。"
         + ("\nscope 按任务委托。你给出 intent、when、期限和权限范围，"
-           "Qwen 到时独立判断具体动作与参数，也可维持原令或交还。无需预填动作坐标。"
+           "本地副官到时独立判断具体动作与参数，也可维持原令或交还。无需预填动作坐标。"
+           "仅 scope 任务可另加同级 autonomy:{actions?,maxChoices?,executeIf?} 收窄执行权。"
+           "actions 只允许直执的动作名数组，maxChoices 为当次具体候选数量上限（0 只建议），"
+           "executeIf 为公开事实比较式。未列条件不限制。超出则只把建议交你决定，不自动执行。"
+           "localControl.recent 的 consult 是未执行的建议，分歧也只请求本次复核，不替你撤回后续委托。"
            + scope_help if scope_help else "")
     )
 
@@ -98,8 +102,39 @@ def validate_end(rule, driver, events):
     ):
         raise ValueError("until needs an event with optional ID filter or a test")
     game_conditions.validate_rule(rule, driver)
-    if "event" in rule and (not isinstance(rule["event"], str) or rule["event"] not in events):
+    if "event" in rule and (not isinstance(rule["event"], str) or rule["event"] not in events
+                            or rule["event"] in game_conditions.WAKE_ONLY):
         raise ValueError("unsupported end event")
+
+
+def validate_autonomy(raw, driver):
+    """Owner opt-in. The envelope can only narrow a pre-existing task scope."""
+    policy = raw["autonomy"]
+    scope = raw.get("scope")
+    if (not isinstance(scope, dict) or not isinstance(policy, dict) or not policy
+            or policy.keys() - {"actions", "maxChoices", "executeIf"}):
+        raise ValueError("autonomy requires a scope and explicit execution limits")
+    if "maxChoices" in policy and (type(policy["maxChoices"]) is not int or not 0 <= policy["maxChoices"] <= 16):
+        raise ValueError("maxChoices must be an integer from 0 to 16")
+    if "actions" in policy:
+        allowed = policy["actions"]
+        if (not isinstance(allowed, list) or not all(isinstance(k, str) and k.strip() for k in allowed)
+                or len(set(allowed)) != len(allowed) or ("actions" in scope and
+                (not isinstance(scope["actions"], list) or any(k not in scope["actions"] for k in allowed)))):
+            raise ValueError("autonomy.actions must be a distinct subset of authorized actions")
+    if "executeIf" in policy:
+        game_conditions.validate_rule({"test": policy["executeIf"]}, driver)
+
+
+def execution_limit(policy, driver, sample):
+    """Unknown facts do not grant execution. Do not treat missing data as a successful test."""
+    if "executeIf" in policy:
+        try:
+            if game_conditions.level(policy["executeIf"], driver.facts(sample)) is not True:
+                return "execution-condition"
+        except (AttributeError, ValueError, TypeError, KeyError, IndexError, OverflowError, RuntimeError):
+            return "execution-condition-unavailable"
+    return None
 
 
 def task(raw, driver, events):
@@ -107,6 +142,8 @@ def task(raw, driver, events):
         raise ValueError("task needs its own intent")
     if len(raw.keys() & {"do", "options", "scope"}) != 1:
         raise ValueError("choose one execution mode for a task")
+    if "autonomy" in raw:
+        validate_autonomy(raw, driver)
     if "until" in raw:
         validate_end(raw["until"], driver, events)
     if raw.keys() & {"expect", "checkMs"}:
@@ -119,7 +156,7 @@ def task(raw, driver, events):
         or not raw["trialOf"].startswith("response-note-")
     ):
         raise ValueError("trialOf requires an existing response note and an observable expectation")
-    normalized = {k: v for k, v in raw.items() if k not in ("until", "checkMs", "expect", "do", "trialOf")}
+    normalized = {k: v for k, v in raw.items() if k not in ("until", "checkMs", "expect", "do", "trialOf", "autonomy")}
     if "do" in raw:
         normalized["options"] = [raw["do"]]
     return normalized

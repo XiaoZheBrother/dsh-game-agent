@@ -101,10 +101,47 @@ class EntryTests(unittest.TestCase):
         self.assertTrue(from_profile.event_driven and from_profile.crew)
         self.assertEqual(ra2_campaign.crew_routing(from_profile), TEAM)
 
+    def test_offline_evidence_never_enables_a_missing_role_or_chooses_a_model(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        path = self.root / "offline.json"
+        args = self.args + ["--brief", "x", "--local-benchmark", str(path)]
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            ra2_campaign.options(args)
+        args += ["--event-driven", "--local-advice-port", "58123", "--local-delegation"]
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            ra2_campaign.options(args)
+        args += ["--local-model-id", "advisor-a"]
+        for mode in ("campaign", "skirmish"):
+            cfg = ra2_campaign.options(args, default_mode=mode)
+            self.assertEqual((cfg.local_benchmark, cfg.local_model_id, cfg.mode), (path, "advisor-a", mode))
+            self.assertEqual(ra2_campaign.crew_routing(cfg), TEAM)
+            self.assertFalse(path.exists())
+
+    def test_resume_retains_no_authority_or_numbers_from_an_earlier_model(self):
+        self.assertFalse(ra2_campaign.offline_reset(self.root, "same", "other", None))
+        archive = self.root / "cooperation.jsonl"
+        archive.write_text(json.dumps(dict(session="same", status="offline",
+                                           evidence={"label": "old", "scores": {"wait": [7, 11]}}))+"\n")
+        self.assertFalse(ra2_campaign.offline_reset(self.root, "unrelated", "new", None))
+        for enabled in (None, "other"):
+            empty = ra2_campaign.offline_reset(self.root, "same", enabled, None)
+            self.assertIn("已失效", empty)
+            self.assertIn("无有效离线统计", empty)
+            self.assertNotIn("old", empty)
+            self.assertNotIn("7/11", empty)
+        current = ra2_campaign.offline_reset(self.root, "same", "new", {"source": "a"*64})
+        self.assertIn("重新提供", current)
+        self.assertIn(game_entry.LOADED_DIGEST[:12], current)
+        self.assertIn("new", current)
+
     def test_no_mixing_old_modules_digests_or_session_modes(self):
-        with patch.dict(sys.modules, {"ra2_crew": SimpleNamespace(__file__=str(self.root / "ra2_crew.py"))}):
-            with self.assertRaisesRegex(RuntimeError, "Mixed game backends"):
-                game_entry.verify()
+        for name in ("ra2_crew", "game_supply", "game_principles", "game_ballot_replay",
+                     "game_operations", "ra2_operations"):
+            with patch.dict(sys.modules, {name: SimpleNamespace(__file__=str(self.root / (name + ".py")))}):
+                with self.assertRaisesRegex(RuntimeError, "Mixed game backends"):
+                    game_entry.verify()
         args = ra2_campaign.options(self.args + ["--brief", "x"])
         args.expected_digest = "outdated"
         with self.assertRaisesRegex(RuntimeError, "backend changed"):

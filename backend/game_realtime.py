@@ -214,7 +214,10 @@ class Runtime:
                 self.delegation.observe(sample, self.events[start:])
             if self.operations:
                 for signal in self.operations.observe(sample):
-                    self.emit(tick=sample.tick, **signal)
+                    event = self.emit(tick=sample.tick, **signal)
+                    if (event["kind"] in ("focus-met", "supply-review")
+                            and getattr(self.strategy_watch, "on_focus", None)):
+                        self.strategy_watch.on_focus(sample, event)
             self.progress.observe(sample, self.emit)
             if self.strategy_watch:
                 self.strategy_watch.observe(sample)
@@ -293,8 +296,7 @@ class Runtime:
             self.check_current(origin, observed_cursor)
             rule = request.get("when") or {}
             game_conditions.validate_rule(rule, self.driver)
-            if rule.get("event") in ("handoff","local-return") or any(k in ("handoff","local-return") for k in (request.get("cancelOn") or ())):
-                raise ValueError("directed handoff is only a wake event")
+            game_conditions.check_write_events(request)
             if "branch" in request and (not isinstance(request["branch"], str) or not request["branch"].strip()
                                         or not request.get("react") or not key.rpartition(".")[0]):
                 raise ValueError("invalid conditional branch")

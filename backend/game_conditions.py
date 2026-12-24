@@ -13,6 +13,24 @@ OPS = {
 }
 MISSING = object()
 
+# These can be created or cleared by an observer, not by the game's public state.
+# A read-only observer may wake an owner, never trigger/cancel an authorized command.
+WAKE_ONLY = ("handoff", "local-return", "focus-met", "supply-review", "advice")
+
+
+class KnownCounts(dict):
+    """Only for a complete collection. An omitted member type has a count of zero."""
+
+
+def check_write_events(request):
+    rule = request.get("when") or {}
+    for field in ("stopOn", "cancelOn"):
+        values = request.get(field, ())
+        if not isinstance(values, (list, tuple)):
+            raise ValueError("expected an array of cancellation events")
+        if rule.get("event") in WAKE_ONLY or any(k in WAKE_ONLY for k in values):
+            raise ValueError("directed handoff or observation is only a wake event")
+
 
 def number(x):
     return type(x) is int or (type(x) is float and isfinite(x))
@@ -88,7 +106,7 @@ def _evaluate(expr, facts):
         for name in expr["path"]:
             if not isinstance(value, dict):
                 return None
-            value = value.get(str(name), MISSING)
+            value = value.get(str(name), 0 if isinstance(value, KnownCounts) else MISSING)
     else:
         group = facts.get(expr["count"]) if isinstance(facts, dict) else None
         if not isinstance(group, dict):

@@ -47,7 +47,7 @@ class Waypoints:
                 "movingTo": self.points[self.traveling[-1]] if self.traveling else None}
 
 GUIDE = (
-    '\n前线可按任务持续托管给 Qwen。tasks 的 scope 模式另可用 when:{event:"opportunity",'
+    '\n前线可按任务持续托管给本地副官。tasks 的 scope 模式另可用 when:{event:"opportunity",'
     "exceptionsOnly:true}，可附 test。登记时已有机会、范围内新对象出现或可行动集合改变时，"
     "由本地按你的 intent 和权限自主判断，不周期重发。exceptionsOnly 可省略，"
     "true 时已覆盖的普通接触由本地先管，显式订阅、损失、遇险、失败和交还仍能唤醒你。"

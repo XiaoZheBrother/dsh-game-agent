@@ -3,8 +3,9 @@
 from collections import Counter, defaultdict, deque
 from copy import deepcopy
 from statistics import median
+from game_supply import SupplyWatch, EVENT, MET, BRIEF as SUPPLY_BRIEF
 
-EVENTS = frozenset({"capacity-open", "capacity-loss"})
+EVENTS = frozenset({"capacity-open", "capacity-loss", EVENT, MET})
 
 BRIEF = (
     "\noperations 是同局共用的态势记录，不含行动规则。windowSec 内现金净变化 cashDelta，"
@@ -14,7 +15,7 @@ BRIEF = (
     "travelSec 是据上次生产附近新增位置到受损点的格距和实测移动速度估算的直达秒数，"
     "不含排队、绕路和装卸，缺数据就省略。生产、留资、增援、是否并行及调整时机都由自己决定。"
     "跨分工用 note、notify 交接。可用 wait.stopOn 订阅变化。"
-)
+) + SUPPLY_BRIEF
 
 
 def _distance(a, b):
@@ -47,6 +48,7 @@ class Operations:
         self.motion = {}
         self.rates = defaultdict(lambda: deque(maxlen=24))
         self.pressure = None
+        self.supply = SupplyWatch(window)
 
     def _move(self, uid, name, pos, t, reset):
         if not pos:
@@ -85,7 +87,7 @@ class Operations:
                 self.motion.pop(uid, None)
                 left[name] += 1
             elif pos and hp is not None and now[uid][1] is not None and hp > now[uid][1]:
-                self.pressure = t, now[uid][2] or pos
+                self.pressure = t, now[uid][2] or pos, name
         for uid, (name, hp, pos) in now.items():
             fresh = uid not in before or before[uid][0] != name
             self._move(uid, name, pos, t, fresh)
@@ -99,8 +101,6 @@ class Operations:
                             self.origin[name] = pos
         if joined or left:
             self.entries.append((t, joined, left))
-        while self.entries and t - self.entries[0][0] > self.window:
-            self.entries.popleft()
         return left
 
     def observe(self, sample):
@@ -112,6 +112,11 @@ class Operations:
         data = self.project(sample.world)
         if data is None:
             self.prev = None
+            self.supply.gap()
+            self.history.clear()
+            self.pressure = None
+            self.entries.clear()
+            self.started = t
             self.idle.clear()
             self.building.clear()
             self.motion.clear()
@@ -119,7 +124,13 @@ class Operations:
             return []
         lanes, active = data["lanes"], data["active"]
         self._lead(active, t)
-        left = self._flow(data, t)
+        known = data.get("rosterKnown", True)
+        if not known:
+            self.prev = None
+            self.ready.clear()
+            self.motion.clear()
+            self.pressure = None
+        left = self._flow(data, t) if known else {}
         trimmed = {}
         idle = {}
         build, travel = {}, {}
@@ -138,10 +149,12 @@ class Operations:
         if names := left.keys() & offered:
             events.append({"kind": "capacity-loss", "ids": sorted(names)})
         self.idle = idle
-        self.prev = data
+        self.prev = data if known else None
         self.history.append((t, data["cash"]))
         while len(self.history) > 1 and t - self.history[0][0] > self.window:
             self.history.popleft()
+        while self.entries and t - self.entries[0][0] > self.window:
+            self.entries.popleft()
         joined, departed = Counter(), Counter()
         for _, arrivals, losses in self.entries:
             joined.update(arrivals)
@@ -149,9 +162,9 @@ class Operations:
         summary = {
             "windowSec": round(min(self.window, t - self.started), 1),
             "lanes": trimmed,
-            "joined": dict(joined),
-            "departed": dict(departed),
         }
+        if known:
+            summary.update(joined=dict(joined), departed=dict(departed))
         if self.history[0][1] is not None and data["cash"] is not None:
             summary["cashDelta"] = data["cash"] - self.history[0][1]
         pressure = self.pressure and 0 <= t - self.pressure[0] <= self.window
@@ -166,6 +179,16 @@ class Operations:
             summary["buildSec"] = build
         if travel:
             summary["travelSec"] = travel
+        if data.get("supply") is not None or self.supply.follow or self.supply.pending:
+            counts = Counter(v[0] for v in data["members"].values())
+            if data.get("supply") is not None:
+                info = dict(data["supply"], windowSec=self.window)
+                if known:
+                    info["rosterOffered"] = sorted(counts.keys() & offered)[:24]
+                data = dict(data, supply=info)
+                if pressure:
+                    summary["pressure"].update(type=self.pressure[2], offered=self.pressure[2] in offered)
+            events.extend(self.supply.observe(sample, data, summary, counts))
         self.frames[(sample.tick, t)] = summary
         if len(self.frames) > 128:
             del self.frames[next(iter(self.frames))]

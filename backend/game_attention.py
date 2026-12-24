@@ -181,6 +181,8 @@ class Watch:
                 "support-change",
                 "capacity-open",
                 "capacity-loss",
+                "supply-review",
+                "focus-met",
                 "damage",
                 "contact",
                 "roster-left",

@@ -38,6 +38,30 @@ def position(x, tick=2, **kwargs):
     return s
 
 
+def test_reference_is_observation_only_and_does_not_authorize_a_new_destination(lab):
+    from ra2_delegation import present
+
+    t = lab
+    anchor = {"x": 50, "y": 20}
+    spec = mission(units=["u"], actions=["move"], radius=2,
+                   destinations=[{"x": 12, "y": 2}, {"x": 8, "y": 2}], reference=anchor)
+    t.submit(tasks=[spec])
+    t.rt.publish(position(10))
+
+    def choose(packet):
+        allowed = deepcopy(packet["options"])
+        scene, labels = present(packet)
+        assert scene["现场"]["测距参照点"] == "(50,20)"
+        assert all("格" in s for s in labels.values())
+        assert packet["options"] == allowed and len(allowed) == 2
+        assert all(o["cell"] != anchor for o in allowed.values())
+        return "X"
+
+    t.local.choose = choose
+    t.local.resolve(t.local.pending.popleft())
+    assert outcome(t, "pass") and not t.writes
+
+
 def test_event_live_positions_and_no_static_options(lab):
     t = lab
     assert "scope" in t.actor.reply_format()
@@ -327,7 +351,10 @@ def test_scoped_tasks_in_a_non_rts_adapter(tmp_path):
     rt = Runtime(t, lambda *_: None)
     rt.publish(frame())
     fake = LocalChoice(1, "unused")
-    fake._pick = lambda *a, **kw: "roll"
+    def pick(scene, *_, **kw):
+        menu = scene["可选操作"]
+        return next(k for k, v in menu.items() if v == {"action": "roll", "die": 2})
+    fake._pick = pick
     local = game_delegation.Delegation(fake.choose_authorized, adapter)
     crew = assemble(
         rt,
@@ -360,27 +387,26 @@ def test_scoped_tasks_in_a_non_rts_adapter(tmp_path):
         crew.join()
 
 
-def test_verb_and_argument_must_both_be_chosen():
+def test_complete_actions_rotate_without_a_blind_verb_vote():
     options = {k: dict(action="move", cell=n) for n, k in enumerate("ABCDE")}
     options["F"] = dict(action="guard")
     ballots = authorization(dict(scope={"actions": ["move", "guard"]}, options=options))
     phases = []
 
     def choose(scene, instruction, grammar, choices):
-        phases.append(tuple(choices))
-        if "move" in choices:
-            assert len(choices) == 4
-            return "move"
-        return "p2"
+        menu = scene["可选操作"]
+        assert set(menu) == set(choices) and set(choices.values()) == set("ABCDEFXY")
+        assert all(options[k] in menu.values() for k in options)
+        key = next(k for k, v in menu.items() if v == options["B"])
+        phases.append(key)
+        return key
 
-    assert ballots.balanced(choose) == "B" and len(phases) > 2
-    votes = iter(["p1", "p2", "p3", "p4"])
-    assert (
-        ballots.balanced(
-            lambda s, i, g, choices: "move" if "move" in choices else next(votes)
-        )
-        == "Y"
-    )
+    assert ballots.balanced(choose) == "B" and len(set(phases)) == 2
+    for letter in "ABCDEFGH":
+        vote = ballots.balanced(lambda *_, k=letter: k)
+        assert vote == "Y" and not vote.audit["agreement"]
+    with pytest.raises(ValueError):
+        ballots.balanced(lambda *_: "move")
 
 
 @pytest.mark.parametrize("case", ["reader", "writer"])

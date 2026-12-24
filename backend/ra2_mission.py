@@ -8,15 +8,16 @@ from game_mandate import EVENT, Waypoints
 TRAVEL = frozenset({"move", "attack-move"})
 RANGED = TRAVEL | {"attack"}
 HELP = (
-    "scope:{units,actions,radius?,mode?,targetTypes?,targetKinds?,destinations?}。units 为明确的己方机动单位ID字符串数组，"
+    "scope:{units,actions,radius?,mode?,targetTypes?,targetKinds?,destinations?,reference?}。units 为明确的己方机动单位ID字符串数组，"
     "actions 为允许的动作名数组，均从上述可用范围选。默认全组，mode:affected 只允许命中事件的对应成员单独行动。"
     "有移动或攻击须给正整数 radius，所选目的地或当前可见敌人的格距不得超出任一执行者的该半径。"
     "可选 destinations:[{x,y},…] 限定移动候选，最多16个点。届时仅列范围内的指定点，均不可选时不补别处。"
     "省略时在半径内采样。intent 仅传递意图，不生成坐标或命令。"
+    "移动可指定 reference:{x,y} 作测距参照，只显示各候选离它的格距，不增加可选点、不代表能到达。"
     "mode:available 可只用名单内当前可见可控的成员，攻击时按各目标取范围内成员。失去控制的成员永不补回。"
     "targetTypes 按具体型号、targetKinds 按类别筛选攻击目标。两者皆可省略，两个都填取交集。"
     "filterGap 列出范围内因筛选未授权的可见型号及其类别。opportunity 使用 group 或 available，通常含 attack。"
-    "想让 Qwen 持续选择航点时，可在 opportunity 的 scope 里加 visitRadius(非负整数，小于 radius) 和 destinations。"
+    "想让副官持续选择航点时，可在 opportunity 的 scope 里加 visitRadius(非负整数，小于 radius) 和 destinations。"
     "已经在容差内的点不发移动票，也不补记到达，离开后才可再选。"
     "只允许 move、attack-move 中一种或两种，可另含 attack。起步、实测到达后，它可自主从未到且范围内的指定点选下一步，"
     "也可不动或交还。成员需要在镜头内才可下令。visitRadius 按该次接令成员同时与目标点相距格数核对，"
@@ -43,7 +44,7 @@ def _position(value):
 
 
 def groups(scope, rule, allowed):
-    if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes", "targetKinds", "destinations", "visitRadius"}:
+    if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes", "targetKinds", "destinations", "visitRadius", "reference"}:
         raise ValueError("unknown scope field")
     units, actions = scope.get("units"), scope.get("actions")
     if not _distinct(units) or len(units) > 64:
@@ -56,6 +57,10 @@ def groups(scope, rule, allowed):
     elif "radius" in scope:
         raise ValueError("radius does not constrain an unpositioned action")
     points = destinations(scope, _position, 16)
+    if "reference" in scope:
+        if not TRAVEL.intersection(actions) or not isinstance(scope["reference"], dict):
+            raise ValueError("reference requires a movement action and a grid point")
+        scope = dict(scope, reference=_position(scope["reference"]))
     if points is not None:
         if not TRAVEL.intersection(actions):
             raise ValueError("destinations require a movement action")

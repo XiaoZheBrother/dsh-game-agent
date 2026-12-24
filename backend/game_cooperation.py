@@ -17,7 +17,7 @@ import game_shadow
 
 
 BRIEF = (
-    "在你的职责内，本地 Qwen 是可以分工的副官。你思考时现场仍在变化，它可以并行工作。"
+    "你可在职责内与本地副官分工。你思考时现场仍在变化，它可以并行工作。"
     "你可以自行动手、直接预设、提供备选，或在支持 scope 时按任务划定权限，由副官当场选择具体动作和参数。"
     "它也可以暂不行动或交还。你决定是否授权、对象、条件、范围、期限、次数和撤回时机。"
     "结合实际回执和新观察，自主决定保留、扩大、缩小或收回。"
@@ -47,6 +47,7 @@ STATUSES = frozenset(
         "match-end",
         "offered",
         "selected",
+        "consult",
         "ignored",
         "pass",
         "returned",
@@ -249,10 +250,12 @@ def history(database, game, mode, session, profile):
 class Cooperation:
     """One in-memory ledger per session. No model calls, cues, timers or actions."""
 
-    def __init__(self, profile=None, previous=()):
+    def __init__(self, profile=None, previous=(), *, benchmark=None):
         self.profile = list(profile or ())
         self.partial = False
         self.previous = list(previous)
+        from game_ballot_replay import brief
+        self.benchmark = brief(benchmark)
         self.lock = Lock()
         self.session = self.owner = None
         self.speeds = {k: [] for k in SPEEDS}
@@ -262,10 +265,13 @@ class Cooperation:
         self.effect_log_errors = 0
 
     def intro(self):
+        label = self.profile[1] if len(self.profile) == 2 else None
+        brief = BRIEF + (f"本地副官的配置标签为 {label}。" if valid_label(label) else "")
+        brief += self.benchmark
         if not self.previous:
-            return BRIEF
+            return brief
         return (
-            BRIEF
+            brief
             + "\n以往同配置协作记录。自身复盘为当时判断，未验证。qwen 是副官受托，"
             "fixed 为独立直接预案。armed 为登记次数，submitted 为有提交回执，缺项无样本。\n"
             + (game_shadow.LABELS if any("windows" in p for p in self.previous) else "")
@@ -312,12 +318,13 @@ class Cooperation:
                     "fixedReceipt" if group == "fixed" else "toReceipt",
                     row.get("fromSampleMs"),
                 )
-        elif group == "qwen" and status in ("selected", "pass", "returned", "ignored"):
+        elif group == "qwen" and status in ("selected", "pass", "returned", "ignored", "consult"):
             self.timing("choose", row.get("elapsedMs"))
         if status in STATUSES:
             self.counts[group][status] += 1
         if status in (
             "pass",
+            "consult",
             "returned",
             "failed",
             "ignored",
@@ -337,6 +344,8 @@ class Cooperation:
                         "frame",
                         "status",
                         "reason",
+                        "sourceFrame",
+                        "suggestion",
                     )
                     if k in row
                 }

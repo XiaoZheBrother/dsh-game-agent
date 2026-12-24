@@ -67,6 +67,7 @@ def options(argv=None, *, default_mode="campaign"):
     p.add_argument("--event-driven", action="store_true", help="Wake the active crew on changes and actor watches.")
     p.add_argument("--local-advice-port", type=int, help="Private loopback llama.cpp, GAME_ADVICE_KEY required.")
     p.add_argument("--local-model-id", help="Local model label for matching past collaboration evidence. Does not select a server.")
+    p.add_argument("--local-benchmark", type=Path, help="Optional offline counts for this game/mode/model/build. No grants.")
     p.add_argument("--local-delegation", action="store_true", help="Offer revocable scoped options to the primary controller. Starts unarmed.")
     p.add_argument("--local-experience", action="store_true",
                    help="Read scoped game notes and link the native post-game review as an unverified candidate.")
@@ -108,6 +109,8 @@ def options(argv=None, *, default_mode="campaign"):
         p.error("local delegation requires --local-advice-port")
     if args.local_model_id and not game_cooperation.valid_label(args.local_model_id):
         p.error("expected a local model label, for example model-4B-Q4")
+    if args.local_benchmark and not (args.local_delegation and args.local_model_id):
+        p.error("local benchmark requires --local-model-id and --local-delegation")
     if args.local_experience and args.local_advice_port is None:
         p.error("local experience requires --local-advice-port")
     if args.attention_weights and args.local_advice_port is None:
@@ -200,6 +203,7 @@ class CampaignTools:
         self.viewer_book = None
         self.campaign_memory = None
         self.local_book = None
+        self.principles = None
         self.cooperation = None
         self.host = host
         self.channel = getattr(getattr(game,"adapter",None),"channel","1")
@@ -291,6 +295,8 @@ class CampaignTools:
                     return {"available": False}
                 return self.campaign_memory.ask(sample, params)
             local = self.store.recall(sample.world)
+            if params.get("topic") == "principles" and self.principles:
+                return {"principles": self.principles.read()}
             query = params.get("query", "")
             more = {}
             if params.get("topic") == "cooperation" and self.cooperation:
@@ -357,6 +363,21 @@ def bind_roles(root, binding, player, planner, guide, crew=None):
             raise RuntimeError("Game roles differ from the saved session")
     else:
         atomic(route, roles)
+
+
+def offline_reset(root, session, label, evidence):
+    """A resumed thread retains old prose. Explicitly retire any earlier scorecards."""
+    try:
+        if not any(isinstance(row, dict) and row.get("session") == session and row.get("status") == "offline"
+                   for row in read_stream(root, "cooperation")):
+            return ""
+    except (OSError, ValueError, RecursionError):
+        # A damaged optional history can never authorize reusing its old figures.
+        pass
+    current = label if game_cooperation.valid_label(label) else "无已标识副官"
+    status = "仅以本次重新提供的离线统计为准。" if evidence else "本次无有效离线统计。"
+    return (f"\n本局已重连，之前所有离线成绩单均已失效。当前标签 {current}，"
+            f"构建 {game_entry.LOADED_DIGEST[:12]}。{status}原授权不继承。")
 
 
 def crew_routing(args):
@@ -570,6 +591,18 @@ def run_owned(args):
             from game_local_memory import LocalBook
             if book.home:
                 shared_book = book.home / "feiyu-runtime" / "character.sqlite3"
+            if team_mode and shared_book and shared_book.is_file():
+                import game_principles
+                try:
+                    tools.principles = game_principles.Principles(
+                        shared_book, book.game, sample.session, game_principles.RTS, game_principles.situations
+                    )
+                    campaign_intro += game_principles.BRIEF
+                    trace("principles", dict(session=sample.session, status="pinned", versions=[
+                        [item["key"], item["source"]] for item in tools.principles.read()
+                    ]))
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    trace("errors", dict(phase="principles", error=type(exc).__name__))
             snapshot_book = LocalBook.capture(
                 book.game, sample.session, database=shared_book, viewers=book.items.values(), store=store,
                 campaign_scope=campaign.board if campaign else None,
@@ -582,6 +615,7 @@ def run_owned(args):
             )
             tools.local_book = snapshot_book
             trace("local-memory", dict(session=sample.session, status="loaded", **snapshot_book.summary()))
+        offline_evidence = None
         if enable_local:
             profile = [handle.actor.active_model, getattr(args, "local_model_id", None)]
             previous = []
@@ -590,10 +624,23 @@ def run_owned(args):
                     previous = game_cooperation.history(shared_book, book.game, mode, sample.session, profile)
                 except (OSError, sqlite3.Error, ValueError) as exc:
                     trace("errors", dict(phase="cooperation-lookup", error=type(exc).__name__))
-            tools.cooperation = cooperation = game_cooperation.Cooperation(profile, previous)
+            if benchmark_file := getattr(args, "local_benchmark", None):
+                import game_ballot_replay
+                try:
+                    offline_evidence = game_ballot_replay.benchmark(
+                        benchmark_file, game=book.game, mode=mode, label=profile[1], digest=game_entry.LOADED_DIGEST
+                    )
+                except (OSError, ValueError, RecursionError) as exc:
+                    trace("errors", dict(phase="offline-benchmark", error=type(exc).__name__))
+                if offline_evidence:
+                    trace("cooperation", dict(status="offline", session=sample.session, evidence=offline_evidence))
+            tools.cooperation = cooperation = game_cooperation.Cooperation(profile, previous, benchmark=offline_evidence)
             trace("cooperation", dict(session=sample.session, status="prior", profile=profile, records=previous,
                                       readScope="same-game-mode-models" if all(profile) and shared_book
                                       else "session-only: no tagged model or notebook"))
+        if binding:
+            scope = getattr(args, "local_model_id", None) if enable_local else None
+            campaign_intro += offline_reset(root, sample.session, scope, offline_evidence)
         if slow_model:
             tools.manual = tools.manual.replace("用同一会话多想一轮复查局势", "让后台的自己复查局势")
             tools.manual += (
@@ -617,6 +664,8 @@ def run_owned(args):
                 persona + "\n本局任务信息\n" + args.brief + "\n过去的记录\n" + compact(memory)
                 + book.intro() + campaign_intro
             )
+            if cooperation:
+                advice_context += cooperation.benchmark
             if driver.player_ui:
                 advice_context += ra2_selection.MANUAL
             advice_context += "\n" + (
@@ -654,6 +703,7 @@ def run_owned(args):
                 evidence=tools.strategy_evidence,
             )
             advisor.campaign_memory = campaign
+            advisor.principles = tools.principles
         intro = (
             persona
             + "\n"
@@ -825,6 +875,7 @@ def run_owned(args):
                     "本局已经结束。原生结算 "
                     + compact(rt.result)
                     + (campaign.review_context(root) if campaign else "")
+                    + (tools.principles.prompt() if tools.principles else "")
                     + "\n以下是本局实际的操作回执摘要 "
                     + compact(
                         [
@@ -856,6 +907,12 @@ def run_owned(args):
                 if campaign and campaign.board:
                     note["campaignScope"] = campaign.board
                 event_id = store.record(mode+"-reflection", note)
+                if tools.principles:
+                    try:
+                        result = tools.principles.finish(rt.result, summary, event_id)
+                        trace("principles", dict(session=sample.session, status="review", results=result))
+                    except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+                        trace("errors", dict(phase="principle-review", error=type(exc).__name__))
                 if shared_book:
                     from game_local_memory import remember
                     try:

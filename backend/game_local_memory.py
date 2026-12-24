@@ -188,7 +188,8 @@ def _shared(path, game, seen, viewers, session=None, campaign_scope=None, campai
         rows = db.execute(
             """
             SELECT v.lesson,v.source,v.verdict,v.data,p.source,p.verdict,p.data FROM game_experience_versions v
-            JOIN (SELECT max(rowid) AS n FROM game_experience_versions WHERE game=? GROUP BY lesson) l
+            JOIN (SELECT max(rowid) AS n FROM game_experience_versions
+                  WHERE game=? AND lesson NOT LIKE 'strategic-prior-%' GROUP BY lesson) l
             ON v.rowid=l.n LEFT JOIN game_experience_versions p ON p.rowid=(
               SELECT max(o.rowid) FROM game_experience_versions o WHERE o.game=v.game AND o.lesson=v.lesson
                 AND o.rowid < v.rowid)
