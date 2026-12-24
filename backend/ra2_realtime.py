@@ -570,6 +570,9 @@ class Ra2:
         if sample.world.get("terminal"):
             return [{"kind": "result", "outcome": sample.world["terminal"]["outcome"]}]
         v = sample.world
+        if (getattr(self, "expected_player", v.get("player")) != v.get("player")
+                or old and old.world.get("player") != v.get("player")):
+            raise RuntimeError("Changed player perspective")
         if old is None:
             self.opening_sample = sample
         self.timeline.add(sample.session, sample.tick, v["owned"], v["entities"])
@@ -662,6 +665,22 @@ class Ra2:
         return self.execute_until(request, origin, latest, None)
 
     def execute_until(self, request, origin, latest, remaining_ms):
+        def same_player(view):
+            # A native viewport can never be replaced by spectator data,
+            # even on a late writer read in the same game session.
+            return (view.get("player") == origin.world.get("player")
+                    and view.get("perspective") == origin.world.get("perspective")
+                    and view.get("perspective") in (None, "viewport"))
+
+        def preflight(view):
+            # All legitimate reads, even for camera settling on an unrelated
+            # direct command, may be the only evidence of a membership change.
+            check = getattr(remaining_ms, "check_sample", None)
+            if check:
+                return check(Sample(origin.session, view["frame"], view))
+            if "delegated" in request:
+                return "missing delegation review"
+
         focus = None
         focusing = False
         interactions = []
@@ -686,16 +705,16 @@ class Ra2:
             v = self.check.read("observe")
             if v.get("sessionId") != origin.session or latest.session != origin.session:
                 return {"status": "not-sent", "reason": "foreign session"}
+            if not same_player(v):
+                return {"status": "not-sent", "reason": "changed player perspective"}
             if v.get("frame", -1) < latest.tick:
                 return {
                     "status": "not-sent",
                     "reason": "stale preflight observation",
                     "checkedFrame": v.get("frame"),
                 }
-            if hasattr(remaining_ms, "check_sample"):
-                reason = remaining_ms.check_sample(Sample(origin.session, v["frame"], v))
-                if reason:
-                    return {"status": "not-sent", "reason": reason, "checkedFrame": v["frame"]}
+            if reason := preflight(v):
+                return {"status": "not-sent", "reason": reason, "checkedFrame": v["frame"]}
             if request.get("when") and not self.ready(
                 request["when"], Sample(origin.session, v["frame"], v)
             ):
@@ -721,8 +740,9 @@ class Ra2:
                                 "reason": focus.get("reason", "focus not confirmed")}
                     v = self.check.read("observe")
                     own, visible = indexes(v)
-                    if (v.get("sessionId") != origin.session or v.get("player") != origin.world["player"]
+                    if (v.get("sessionId") != origin.session or not same_player(v)
                             or v.get("frame", -1) < max(latest.tick, focus.get("frame", 0))
+                            or preflight(v)
                             or key not in own or key not in visible
                             or any(own[key].get(k) != before[k] for k in ("kind", "type", "owner", "cell"))
                             or not still_visible({key: before}, visible, [key])):
@@ -779,8 +799,10 @@ class Ra2:
                     v = self.check.read("observe")
                     if (
                         v.get("sessionId") != origin.session
-                        or k not in factory_candidates(v)
+                        or not same_player(v)
                         or v.get("frame", -1) < max(latest.tick, focus.get("frame", 0))
+                        or preflight(v)
+                        or k not in factory_candidates(v)
                     ):
                         raise ValueError("facility changed")
                     if request.get("when") and not self.ready(
@@ -856,7 +878,8 @@ class Ra2:
             # a stale conditional order, even if every bar is still lit.
             view = self.check.read("observe")
             if (view.get("sessionId") != origin.session or type(frame) is not int
-                    or view.get("frame", -1) < frame or view.get("player") != p["player"]):
+                    or not same_player(view)
+                    or view.get("frame", -1) < frame or preflight(view) or view.get("player") != p["player"]):
                 return False
             if request.get("when") and not self.ready(
                 request["when"], Sample(origin.session, view["frame"], view)
@@ -873,13 +896,10 @@ class Ra2:
             nonlocal approved_frame, roster
             try:
                 if (view.get("sessionId") != origin.session or type(view.get("frame")) is not int
-                        or view.get("player") != v.get("player")):
+                        or not same_player(view)):
                     return False
                 current = Sample(origin.session, view["frame"], view)
-                check = getattr(remaining_ms,"check_sample",None)
-                if "delegated" in request and not check:
-                    return False
-                if (check and check(current)) or current.tick < approved_frame:
+                if preflight(view) or current.tick < approved_frame:
                     return False
                 if request.get("when") and not self.ready(request["when"], current):
                     return False

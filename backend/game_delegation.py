@@ -68,7 +68,11 @@ class Permit:
 
     @property
     def remaining(self):
-        return self.spec["uses"] - self.used
+        return self.spec["uses"] - self.used if "uses" in self.spec else None
+
+    @property
+    def available(self):
+        return self.remaining is None or self.remaining > 0
 
 
 @dataclass
@@ -115,6 +119,7 @@ class Delegation:
         self.serial = 0
         self.stopping = False
         self.checked = None
+        self.interrupted_at = {}
         self.worker = threading.Thread(target=self._run, name="local-choice", daemon=True)
 
     def bind(self, board):
@@ -175,9 +180,13 @@ class Delegation:
             return False
         ids = set(map(str, event.get("ids", ())))
         with self.rt.cv:
-            return any(p.owner == role and p.monitor and p.deadline > self.rt.clock()
-                       and event.get("tick", -1) >= p.admitted and p.monitor.covers(ids)
-                       for p in self.active.values())
+            pending = set(ids)
+            now = self.rt.clock()
+            for p in self.active.values():
+                if (p.owner == role and p.monitor and p.monitor.exceptions_only and p.deadline > now
+                        and event.get("tick", -1) >= p.admitted):
+                    pending.difference_update(p.monitor.handled.intersection(p.monitor.current))
+            return bool(ids) and not pending
 
     def _display_spec(self, p):
         result = deepcopy(p.spec)
@@ -193,15 +202,26 @@ class Delegation:
                     self._display_spec(p),
                     via=p.via,
                     grantStep=p.step,
-                    leftMs=int((p.deadline - now) * 1000),
+                    leftMs=int((p.deadline - now) * 1000) if "durationMs" in p.spec else None,
                     leftUses=p.remaining,
+                    issued=p.used,
                     disabledOptions=sorted(i + 1 for i in p.dropped),
                     **({"covered": sorted(p.monitor.handled),
                         "eligibleNow":deepcopy(p.monitor.current)} if p.monitor else {}),
                 )
                 for p in self.active.values()
-                if p.deadline > now and p.remaining
+                if p.deadline > now and p.available
             ]
+            if inspect := getattr(self.adapter, "filter_gap", None):
+                for entry in active:
+                    permit = self.active[entry["id"]]
+                    if permit.monitor and self._condition(permit, self.rt.latest):
+                        gap = {}
+                        for n, binding in enumerate(permit.bindings):
+                            if n not in permit.dropped:
+                                gap.update(inspect(binding, self.rt.latest))
+                        if gap:
+                            entry["filterGap"] = gap
             view = dict(active=active, recent=list(self.history), **self.cooperation.view())
             if self.checks.recent:
                 view["checks"] = list(self.checks.recent)
@@ -212,14 +232,19 @@ class Delegation:
         if mission:
             if not self.has_scope:
                 raise ValueError("adapter does not support task scopes")
-            fields = fields - {"options"} | {"scope"}
+            fields = fields - {"options"} | {"scope", "lifetime"}
         if not isinstance(spec, dict) or spec.keys() - fields:
             raise ValueError("unknown delegation fields")
         if type(spec.get("interruptRoute", False)) is not bool:
             raise ValueError("interruptRoute must be a boolean")
         if not isinstance(spec.get("id"), str) or not re.fullmatch(r"[\w.-]{1,64}", spec["id"]):
             raise ValueError("missing/invalid delegation id")
+        standing = "lifetime" in spec
+        if standing and (spec["lifetime"] != "session" or "durationMs" in spec):
+            raise ValueError("choose durationMs and uses or lifetime=session with optional uses")
         for name in ("durationMs", "uses"):
+            if standing and name not in spec:
+                continue
             if type(spec.get(name)) is not int or not 0 < spec[name] <= 86400000:
                 raise ValueError("positive integer required: " + name)
         if not isinstance(spec.get("intent", ""), str):
@@ -228,10 +253,12 @@ class Delegation:
         if not isinstance(rule, dict) or not rule:
             raise ValueError("delegate.when requires a public event or test")
         monitor = game_mandate.Monitor.from_rule(rule, mission, self.adapter)
+        if standing and not monitor:
+            raise ValueError("session custody requires an explicit opportunity scope")
         if not monitor and rule.keys() - {"event", "subject", "subjects", "test"}:
             raise ValueError("unknown trigger field")
         game_conditions.validate_rule(
-            {k: v for k, v in rule.items() if k not in ("exceptionsOnly", "afterDirect")}, self.rt.driver
+            {k: v for k, v in rule.items() if k not in ("exceptionsOnly", "afterDirect", "reconsiderOn")}, self.rt.driver
         )
         if not monitor and "event" in rule and rule["event"] not in self.adapter.events:
             raise ValueError("unsupported local event")
@@ -246,11 +273,15 @@ class Delegation:
             if not isinstance(options, list) or not 1 <= len(options) <= len(LETTERS):
                 raise ValueError("expected 1..16 specific local options")
             bindings = [self.adapter.bind(opt, rule, origin, self.rt.latest) for opt in options]
+        handles = getattr(self.adapter, "member_handles", None)
+        if handles and any(origin.tick <= self.interrupted_at.get(uid, -1)
+                           for binding in bindings for uid in handles(binding)):
+            raise ValueError("member control interrupted since this observation")
         return Permit(
             deepcopy(spec),
             role.name,
             step,
-            self.rt.clock() + spec["durationMs"] / 1000,
+            float("inf") if standing else self.rt.clock() + spec["durationMs"] / 1000,
             len(self.rt.events),
             bindings,
             admitted=self.rt.latest.tick,
@@ -404,6 +435,20 @@ class Delegation:
         if len(p.dropped) == len(p.bindings):
             self._drop(p, "lost-control")
 
+    def _remember_breaks(self, previous, current):
+        if previous is None or current.world.get("terminal"):
+            return
+        if observer := getattr(self.adapter, "interrupted_handles", None):
+            for uid in observer(previous, current):
+                self.interrupted_at[uid] = max(self.interrupted_at.get(uid, -1), current.tick)
+
+    def _opportunities(self, p, sample):
+        result = {}
+        for i, binding in enumerate(p.bindings):
+            if i not in p.dropped:
+                result.update(self.adapter.opportunities(binding, sample))
+        return result
+
     def preflight(self, job, previous, current):
         """A writer-only snapshot can invalidate any older permit, never trigger a new task."""
         if current.world.get("terminal"):
@@ -414,6 +459,7 @@ class Delegation:
             previous = self.checked
         if self.checked is None or self.checked.tick <= current.tick:
             self.checked = current
+        self._remember_breaks(previous, current)
         for p in list(self.active.values()):
             if p.admitted > current.tick:
                 continue
@@ -424,6 +470,9 @@ class Delegation:
                         self._drop(p, "until", checkedFrame=current.tick)
                         continue
                 self._narrow(p, current)
+                if p.monitor and self.active.get(p.name) is p:
+                    possible = self._opportunities(p, current) if self._condition(p, current) else {}
+                    p.monitor.restrict(possible)
             except (ValueError, KeyError, AttributeError, IndexError, TypeError, OverflowError):
                 self._drop(p, "unverified-task-end", checkedFrame=current.tick)
         if job.clearance:
@@ -452,6 +501,7 @@ class Delegation:
     def observe(self, sample, events):
         """Called only on a new sample. No network, observation or game call here."""
         before, self.previous = self.previous, sample
+        self._remember_breaks(before, sample)
         terminal_events = events
         if self.checked and self.checked.tick <= sample.tick:
             if before and before.tick < self.checked.tick and hasattr(self.rt.driver, "preflight_events"):
@@ -472,19 +522,15 @@ class Delegation:
                 rising, p.level = level and not p.level, level
                 rule = p.spec["when"]
                 if p.monitor:
-                    eligible = {}
-                    if level:
-                        for i, b in enumerate(p.bindings):
-                            if i not in p.dropped:
-                                eligible.update(self.adapter.opportunities(b, sample))
-                    match = p.monitor.advance(eligible, sample, p.busy or self._reserved(p))
+                    eligible = self._opportunities(p, sample) if level else {}
+                    match = p.monitor.advance(eligible, sample, p.busy or self._reserved(p), events)
                     matches = [match] if match else []
                 elif "event" in rule:
                     # The actor chose raw events, not a debounced notification.
                     matches = list(_events(events, rule))
                 else:
                     matches = [{"kind": "test", "tick": sample.tick}] if rising else []
-                if not matches or not level or p.busy or not p.remaining or self.active.get(p.name) is not p:
+                if not matches or not level or p.busy or not p.available or self.active.get(p.name) is not p:
                     continue
                 self._offer(p, sample, matches[0], before)
             except game_task_rules.AmbiguousScope as exc:
@@ -663,7 +709,7 @@ class Delegation:
         if selected in ("X", "Y"):
             self._log(p, "pass" if selected == "X" else "returned", notice=selected == "Y", **extra)
             return
-        if selected not in q.commands or p.remaining <= 0:
+        if selected not in q.commands or not p.available:
             raise ValueError("unknown or exhausted option")
         entry = q.commands[selected]
         yielding, superseded = [], set()
@@ -736,7 +782,7 @@ class Delegation:
             p.key = None
             p.busy = False
             p.inquiry = None
-            if not p.remaining:
+            if not p.available:
                 self._drop(p, "exhausted")
         row = dict(source, at=time(), frame=self.rt.latest.tick, key=job.key,
                    fromSampleMs=(None if job.acknowledged is None
@@ -775,7 +821,7 @@ class Delegation:
                 scope = self._display_spec(p)["scope"] if p.via == "qwen-mission" else None
             packet = dict(
                 intent=p.spec.get("intent", ""),
-                event={k: q.event[k] for k in ("kind", "ids", "tick") if k in q.event},
+                event={k: q.event[k] for k in ("kind", "ids", "tick", "trigger") if k in q.event},
                 options={k: deepcopy(cmd["params"]) for k, (_, cmd, _) in q.commands.items()},
             )
             packet["observation"] = self.adapter.project(q.sample, packet)

@@ -35,6 +35,8 @@ def present(packet):
     if not targets.issubset(view["visible"]):
         raise ValueError("missing target")
     facts = dict(触发=event["kind"], 我方=mine, 周围=visible)
+    if event.get("trigger"):
+        facts["托管重判事件"] = event["trigger"]
     if packet.get("lastOrders"):
         facts["最近提交过的命令_未必仍有效"] = packet["lastOrders"]
     if "scope" in packet:
@@ -107,6 +109,23 @@ def preflight(request, view):
 
 class Field:
     scope_help = ra2_mission.HELP
+    member_events = frozenset({"damage"})
+
+    @staticmethod
+    def interrupted_handles(previous, current):
+        """Public ownership identity, including off-camera members but no hidden targets."""
+        before = entities(previous.world, "owned")
+        after = entities(current.world, "owned")
+        for uid, actor in before.items():
+            live = after.get(uid)
+            if (not live or live.get("owner") != current.world.get("player")
+                    or (live.get("health") or 0) <= 0
+                    or any(actor.get(k) != live.get(k) for k in ("type", "kind", "owner", "relation"))):
+                yield uid
+
+    @staticmethod
+    def member_handles(binding):
+        return binding[0]["units"]
 
     def bind_scope(self, scope, rule, origin, current):
         bindings = []
@@ -174,6 +193,13 @@ class Field:
     def opportunities(cls, binding, sample):
         scope = cls._visible(binding, sample)
         return ra2_mission.choices(scope, sample.world) if scope else {}
+
+    @classmethod
+    def filter_gap(cls, binding, sample):
+        gaps = {}
+        if ("targetTypes" in binding[0] or "targetKinds" in binding[0]) and (scope := cls._visible(binding, sample)):
+            ra2_mission.choices(scope, sample.world, gaps=gaps)
+        return gaps
 
     @staticmethod
     def covered(inquiry):

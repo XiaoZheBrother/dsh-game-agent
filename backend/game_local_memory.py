@@ -163,6 +163,17 @@ def _tested(card, parent, parent_state, prior):
     )
 
 
+def _bound(record, campaign_scope, campaign_sessions):
+    """A re-indexed session must still match that specific recording's original scope."""
+    if not record.get("campaignScope"):
+        return True
+    sid = record.get("session")
+    if not campaign_scope or not sid or sid not in campaign_sessions:
+        return False
+    source = campaign_sessions[sid] if isinstance(campaign_sessions, dict) else campaign_scope
+    return record["campaignScope"] == source
+
+
 def _shared(path, game, seen, viewers, session=None, campaign_scope=None, campaign_sessions=()):
     """Filter latest version first. A retired, revised or invalid row shadows all ancestors."""
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.35)) as db:
@@ -205,9 +216,7 @@ def _shared(path, game, seen, viewers, session=None, campaign_scope=None, campai
         origin = c.get("origin") or {}
         if not isinstance(origin, dict) or origin.get("type") == "viewer-comment":
             continue
-        if origin.get("campaignScope") and (
-            origin["campaignScope"] != campaign_scope or origin.get("session") not in campaign_sessions
-        ):
+        if not _bound(origin, campaign_scope, campaign_sessions):
             continue
         if key.startswith("response-note-") or origin.get("type") == "response-review":
             match = origin.get("session")
@@ -250,9 +259,7 @@ def _previous(store, game, session, seen, before, campaign_scope=None, campaign_
             continue
         if not isinstance(r, dict) or not _native(r) or r["session"] == session:
             continue
-        if r.get("campaignScope") and (
-            r["campaignScope"] != campaign_scope or r["session"] not in campaign_sessions
-        ):
+        if not _bound(r, campaign_scope, campaign_sessions):
             continue
         key = _review_id(game, r["session"])
         if key not in seen:

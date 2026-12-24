@@ -586,7 +586,9 @@ class Runtime:
                         return 0
                 return None if ttl is None else ttl - (self.clock() - job.queued) * 1000
 
-            if self.delegation and (job.clearance or self.delegation.active):
+            # A direct order can see a roster break while the first grant
+            # is still being prepared. Record that edge even with no leases.
+            if self.delegation:
                 def check_sample(current):
                     with self.cv:
                         if self.end.is_set() or self.active is not job or current.session != job.origin.session:

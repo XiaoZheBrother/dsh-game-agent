@@ -215,7 +215,8 @@ def _cards(db, game, active):
 
 def _home(home):
     base = home or os.environ.get("DSH_HOME") or os.environ.get("DAFEIYU_PREFILL_HOME")
-    return Path(base) if base and Path(base).is_absolute() else None
+    # Never silently merge two supplied relative accounts into game-only.
+    return Path(base).expanduser().resolve() if base else None
 
 
 def _canonical(game, profile):

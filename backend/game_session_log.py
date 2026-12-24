@@ -101,11 +101,13 @@ class SessionLog:
             raise RuntimeError("Evidence archive incomplete") from self.failure
 
 
-def read_samples(path, *, on_truncated=None):
+def read_samples(path, *, on_truncated=None, on_part=None):
     parts = [path]
     if path.name == "observations.jsonl.gz":
         parts += sorted(path.parent.glob("observations.resume-*.jsonl.gz"))
     for part in parts:
+        if on_part:
+            on_part(part)
         try:
             yield from _read_samples(part)
         except EOFError:

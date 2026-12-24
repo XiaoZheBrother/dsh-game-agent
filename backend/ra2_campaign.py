@@ -47,6 +47,8 @@ def options(argv=None, *, default_mode="campaign"):
     p.add_argument("--port", type=int, default=15180)
     p.add_argument("--mode", choices=("campaign","skirmish"), default=default_mode)
     p.add_argument("--brief", help="Current native briefing (required for campaigns)")
+    p.add_argument("--scenario-asset", type=Path, action="append",
+                   help="Exact selected scenario/variant files, hashed only; repeat for multipart packages")
     p.add_argument("--experience", type=Path, help="Existing game-only experience store")
     p.add_argument("--memory", type=Path)
     p.add_argument("--guide", action="store_true")
@@ -97,6 +99,8 @@ def options(argv=None, *, default_mode="campaign"):
         help="Review stale scene commentary before playback (milliseconds from observation).",
     )
     args=p.parse_args(argv)
+    if args.scenario_asset and args.mode != "campaign":
+        p.error("scenario assets require campaign mode")
     if args.local_advice_port is not None and not args.event_driven:
         p.error("local advice requires --event-driven")
     if args.local_delegation and args.local_advice_port is None:
@@ -398,23 +402,43 @@ def run_owned(args):
     binding = json.loads(bindings.read_text("utf8")) if bindings.exists() else None
     if not binding and (journal or (root / "Codex会话.json").exists() or (root / "turns.jsonl").exists()):
         raise RuntimeError("Missing original model/thread binding")
-    bind_roles(root, binding, args.model, slow_model, args.guide, crew_models)
-    persona = args.persona.read_text("utf-8-sig")
-    memory = json.loads(args.memory.read_text("utf-8-sig")) if args.memory else []
     from game_world import SpatialHistory
 
     timeline = SpatialHistory()
+    restored = None
+    if mode == "campaign" and binding:
+        # Check the old asset and the pinned evidence before opening any writer,
+        # appending an observation or touching the saved actor receipt.
+        from types import SimpleNamespace
+        from viewer_learning import _home
+
+        db = host.store.path if host else (getattr(args, "experience", None) or root / "战役经验.sqlite3")
+        restored = ra2_campaign_memory.CampaignMemory.start(
+            db, _home(getattr(args, "viewer_home", None)), root, args.brief,
+            SimpleNamespace(session=binding["session"]), True,
+            assets=getattr(args, "scenario_asset", None), coverage=timeline.coverage,
+        )
+    bind_roles(root, binding, args.model, slow_model, args.guide, crew_models)
+    persona = args.persona.read_text("utf-8-sig")
+    memory = json.loads(args.memory.read_text("utf-8-sig")) if args.memory else []
     history_path = root / "observations.jsonl.gz"
     damaged = []
     if binding and history_path.exists():
-        for meta, state in read_samples(history_path, on_truncated=damaged.append):
+        def boundary(_part):
+            timeline.owned.clear()
+            timeline.coverage.current.clear()
+
+        for meta, state in read_samples(history_path, on_truncated=damaged.append, on_part=boundary):
             if state.get("sessionId") != binding["session"]:
                 raise RuntimeError("Spatial history belongs to a different match")
+            if (state.get("perspective") != "viewport" or state.get("frame") != meta["frame"]
+                    or restored and state.get("player") != restored.player):
+                raise RuntimeError("Spatial history belongs to a different perspective or frame")
             timeline.add(
                 binding["session"], meta["frame"], state["owned"].values(), state["entities"].values()
             )
         # Never infer a traversed edge across a disconnection.
-        timeline.owned.clear()
+        boundary(None)
     trace = SessionLog(root, snapshot)
     for path in damaged:
         trace("recovery", {"at": time.time(), "truncated": path.name})
@@ -432,6 +456,8 @@ def run_owned(args):
         trace.close()
         raise
     driver.timeline = timeline
+    if restored:
+        driver.expected_player = restored.player
     rt = Runtime(driver, trace, args.sample_ms / 1000)
     driver.event_driven = driven
     eyes = PlayerEyes(
@@ -489,8 +515,9 @@ def run_owned(args):
         campaign_intro = ""
         if mode == "campaign":
             try:
-                campaign = ra2_campaign_memory.CampaignMemory.start(
-                    store.path, book.home, root, args.brief, getattr(driver,"opening_sample",sample), bool(binding)
+                campaign = restored or ra2_campaign_memory.CampaignMemory.start(
+                    store.path, book.home, root, args.brief, getattr(driver,"opening_sample",sample), bool(binding),
+                    assets=getattr(args, "scenario_asset", None), coverage=timeline.coverage,
                 )
                 campaign_intro = campaign.intro(memory)
                 tools.campaign_memory = campaign
@@ -499,6 +526,8 @@ def run_owned(args):
             except ra2_campaign_memory.INDEX_ERRORS as exc:
                 campaign = None
                 trace("errors", dict(phase="campaign-memory", error=type(exc).__name__))
+                if binding or getattr(args, "scenario_asset", None) or (root / ra2_campaign_memory.PIN).exists():
+                    raise
         shared_book = None
         cooperation = None
         if sidecar_config:
@@ -510,7 +539,8 @@ def run_owned(args):
             snapshot_book = LocalBook.capture(
                 book.game, sample.session, database=shared_book, viewers=book.items.values(), store=store,
                 campaign_scope=campaign.board if campaign else None,
-                campaign_sessions=tuple(campaign.old.pin) if campaign else (),
+                campaign_sessions={i["session"]: i.get("sourceScope", i["scope"])
+                                   for i in campaign.old.items} if campaign else (),
             )
             sidecar_config[0].memory = (
                 ra2_campaign_memory.ObservationBook(snapshot_book,campaign)

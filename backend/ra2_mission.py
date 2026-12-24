@@ -8,11 +8,13 @@ from game_mandate import EVENT
 TRAVEL = frozenset({"move", "attack-move"})
 RANGED = TRAVEL | {"attack"}
 HELP = (
-    "scope:{units,actions,radius?,mode?,targetTypes?}。units 为明确的己方机动单位ID字符串数组，"
+    "scope:{units,actions,radius?,mode?,targetTypes?,targetKinds?}。units 为明确的己方机动单位ID字符串数组，"
     "actions 为允许的动作名数组，均从上述可用范围选。默认全组，mode:affected 只允许命中事件的对应成员单独行动。"
     "有移动或攻击须给正整数 radius，所选目的地或当前可见敌人的格距不得超出任一执行者的该半径。"
     "mode:available 可只用名单内当前可见可控的成员，攻击时按各目标取范围内成员。失去控制的成员永不补回。"
-    "targetTypes 是可选的攻击目标类型白名单。opportunity 限含 attack 的 group 或 available，"
+    "targetTypes 按具体型号、targetKinds 按类别筛选攻击目标。两者皆可省略，两个都填取交集。"
+    "filterGap 列出范围内因筛选未授权的可见型号及其类别。opportunity 限含 attack 的 group 或 available，"
+    "本游戏 reconsiderOn 支持 damage（可行动成员受击）。"
     "只认当前能确认的可见敌人。半径约束每次点选，不保证游戏寻路或追击范围。"
 )
 
@@ -27,7 +29,7 @@ def _distinct(v):
 
 
 def groups(scope, rule, allowed):
-    if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes"}:
+    if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes", "targetKinds"}:
         raise ValueError("unknown scope field")
     units, actions = scope.get("units"), scope.get("actions")
     if not _distinct(units) or len(units) > 64:
@@ -40,8 +42,9 @@ def groups(scope, rule, allowed):
     elif "radius" in scope:
         raise ValueError("radius does not constrain an unpositioned action")
     mode = scope.get("mode", "group")
-    if "targetTypes" in scope and ("attack" not in actions or not _distinct(scope["targetTypes"])):
-        raise ValueError("targetTypes requires attack and distinct target types")
+    for field in ("targetTypes", "targetKinds"):
+        if field in scope and ("attack" not in actions or not _distinct(scope[field])):
+            raise ValueError(field + " requires attack and distinct target values")
     if rule.get("event") == EVENT and ("attack" not in actions or mode not in ("group","available")):
         raise ValueError("opportunity requires attack and group or available")
     if mode in ("group","available"):
@@ -75,23 +78,29 @@ def _visible_enemy(target, group, limit):
     )
 
 
-def choices(scope, view):
+def _allows(scope, obj):
+    return all(key not in scope or obj.get(field) in scope[key]
+               for key, field in (("targetTypes", "type"), ("targetKinds", "kind")))
+
+
+def choices(scope, view, *, gaps=None):
     """Map targets to *currently* eligible actors, without ranking tactics."""
     units = scope["units"]
     origins = dict(zip(units, _points(scope, view)))
-    allowed = scope.get("targetTypes")
     seen = entities(view, "entities")
     mine = entities(view, "owned")
     result = {}
     for uid, target in seen.items():
         if (uid in mine or type(target.get("owner")) is not int
                 or target["owner"] == view["player"] or target.get("health",1) <= 0
-                or (allowed and target.get("type") not in allowed)
                 or not _visible_enemy(target, (), scope["radius"])):
             continue
         nearby = tuple(k for k, pos in origins.items() if distance(pos, target["cell"]) <= scope["radius"])
         if nearby and (len(nearby) == len(units) or scope.get("mode") == "available"):
-            result[uid] = nearby
+            if _allows(scope, target):
+                result[uid] = nearby
+            elif gaps is not None and target.get("type"):
+                gaps[target["type"]] = target.get("kind")
     return result
 
 
@@ -126,7 +135,7 @@ def contains(scope, command, event, view):
                     and target not in entities(view, "owned")
                     and type(seen.get("owner")) is int and seen["owner"] != view["player"]
                     and seen.get("health",1)>0
-                    and ("targetTypes" not in scope or seen.get("type") in scope["targetTypes"])
+                    and _allows(scope, seen)
                     and _visible_enemy(seen, _points(scope, view), scope["radius"]))
         return params.keys() == keys
     except (TypeError, KeyError, ValueError):

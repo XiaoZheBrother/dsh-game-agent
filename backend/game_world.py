@@ -4,6 +4,8 @@ from collections import Counter, deque
 from math import hypot
 from threading import RLock
 
+from game_survey import Coverage, visible_contacts
+
 
 def xy(obj):
     p = obj["cell"]
@@ -22,6 +24,7 @@ class SpatialHistory:
         self.visible = set()
         self.owned = {}
         self.span = span
+        self.coverage = Coverage(span)
         self.latest = 0
         self.recent = deque(maxlen=30)
 
@@ -53,6 +56,9 @@ class SpatialHistory:
                     self.recent.append([z, y, obj["type"], tick])
             self.owned = now
             self.visible = {str(e["id"]) for e in visible}
+            self.coverage.update(session, tick, (
+                (uid, xy(obj)) for uid, obj in now.items() if obj.get("kind") != "building"
+            ), self.visible, visible_contacts(visible, now))
             for e in visible:
                 if e.get("cell") and str(e["id"]) not in now:
                     self.objects[str(e["id"])] = {

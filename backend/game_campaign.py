@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import unicodedata
@@ -20,9 +21,29 @@ def fingerprint(value):
     return hashlib.sha256(_json(value).encode("utf8")).hexdigest()
 
 
-def board_key(game, level, player, landmarks, spawn):
+def asset_key(files):
+    """Fingerprint the operator's selected scenario package without interpreting its contents."""
+    if not files:
+        return None
+    hashes = []
+    for path in map(Path, files):
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError("Need nonempty local scenario assets")
+        digest = hashlib.sha256()
+        with path.open("rb") as src:
+            for block in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(block)
+        hashes.append(digest.hexdigest())
+    return fingerprint(["scenario-assets-1", sorted(hashes)])
+
+
+def board_key(game, level, player, landmarks, spawn, asset=None):
     """The same scenario and initial visible board. Never match on level number alone."""
     key = " ".join(unicodedata.normalize("NFKC", level).split())
+    if asset is not None:
+        if not key or not game or player is None or not isinstance(asset, str) or not re.fullmatch("[a-f0-9]{64}", asset):
+            raise ValueError("Incomplete scenario identity")
+        return fingerprint(["campaign-assets-v2", game, key, player, asset])
     anchors = sorted(set(landmarks))
     initial = ["static", anchors] if anchors else ["spawn", sorted(spawn)]
     if not key or not game or player is None or not initial[1]:
@@ -33,6 +54,7 @@ def board_key(game, level, player, landmarks, spawn):
 _WINS = {"victory", "win"}
 _LOSSES = {"defeat", "loss"}
 _TABLE = "game_campaign_attempts_v1"
+_LINKS = "game_campaign_sources_v2"
 
 
 class Archive:
@@ -70,6 +92,37 @@ class Archive:
                 raise ValueError("Conflicting evidence for the same match")
             return bool(put.rowcount)
 
+    def link(self, item, scope, contacts, source_journal, *, write=True):
+        """Append a verified lookup, never edit or duplicate the source attempt."""
+        sid = item["session"]
+        if not scope or not item.get("scope") or scope == item["scope"]:
+            raise ValueError("Expected an older attempt with a different opening signature")
+        payload = _json(dict(sourceScope=item["scope"], sourceDigest=fingerprint(item),
+                             scope=scope, contacts=contacts, sourceJournal=source_journal))
+        data = (self.profile, sid, scope, fingerprint(payload), payload)
+        mode = "rw" if write else "ro"
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=" + mode, uri=True, timeout=3)) as db, db:
+            if db.execute(
+                f"SELECT digest,payload,scope,ended,outcome FROM {_TABLE} WHERE profile=? AND session=?",
+                (self.profile, sid),
+            ).fetchone() != (fingerprint(item), _json(item), item["scope"], item["ended"], item["outcome"]):
+                raise ValueError("Historical run missing or different from its archive")
+            if not write:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_LINKS,)).fetchone():
+                    old = db.execute(f"SELECT * FROM {_LINKS} WHERE profile=? AND session=?",
+                                     (self.profile, sid)).fetchone()
+                    if old is not None and old != data:
+                        raise ValueError("Conflicting association for a settled run")
+                return False
+            db.execute(f"""CREATE TABLE IF NOT EXISTS {_LINKS}(
+                profile TEXT NOT NULL, session TEXT NOT NULL, scope TEXT NOT NULL,
+                digest TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(profile,session))""")
+            inserted = db.execute(f"INSERT OR IGNORE INTO {_LINKS} VALUES (?,?,?,?,?)", data)
+            if db.execute(f"SELECT * FROM {_LINKS} WHERE profile=? AND session=?",
+                          (self.profile, sid)).fetchone() != data:
+                raise ValueError("Conflicting association for a settled run")
+            return bool(inserted.rowcount)
+
     def load(self, scope, current, before, *, pin=None):
         if not scope or not self.path.is_file():
             if pin:
@@ -87,6 +140,26 @@ class Archive:
                 WHERE profile=? AND scope=? AND session<>? AND ended<? ORDER BY ended DESC,session""",
                 (self.profile, scope, current, before),
             ).fetchall()
+            links = {}
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_LINKS,)).fetchone():
+                joined = db.execute(
+                    f"""SELECT a.session,a.ended,a.outcome,a.digest,a.scope,b.digest,b.payload FROM {_LINKS} b
+                    JOIN {_TABLE} a USING(profile,session)
+                    WHERE b.profile=? AND b.scope=? AND a.session<>? AND a.ended<?""",
+                    (self.profile, scope, current, before),
+                )
+                for sid, ended, outcome, original, source_scope, digest, raw in joined:
+                    if pin is not None and sid not in pin:
+                        continue
+                    link = json.loads(raw)
+                    if (fingerprint(raw) != digest or link["sourceDigest"] != original
+                            or link["sourceScope"] != source_scope
+                            or link["scope"] != scope or link["sourceScope"] == scope
+                            or set(link) != {"sourceScope", "sourceDigest", "scope", "contacts", "sourceJournal"}):
+                        raise ValueError("Unverifiable scenario association")
+                    links[sid] = link
+                    records.append((sid, ended, outcome, original))
+                records.sort(key=lambda row: (-row[1], row[0]))
             # Preserve at least the last attempt of either result even after many retries.
             if pin is None:
                 chosen = {v[0] for v in records[:10]}
@@ -110,12 +183,14 @@ class Archive:
                     fingerprint(item) != digest
                     or item.get("version") != 1
                     or item["session"] != sid
-                    or item["scope"] != scope
+                    or item["scope"] != links.get(sid, {}).get("sourceScope", scope)
                     or item["outcome"] != outcome
                     or item["ended"] != ended
-                    or pin is not None
-                    and pin.get(sid) != digest
                 ):
+                    raise ValueError("Mismatched campaign index")
+                if sid in links:
+                    item.update(links[sid])
+                if pin is not None and pin.get(sid) != fingerprint(item):
                     raise ValueError("Mismatched campaign index")
                 known.append(item)
             return known
@@ -353,6 +428,10 @@ class Memories:
         if not self.items:
             return {}
         selected = [self.items[0]]
+        fastest = min((i for i in self.items if i["outcome"] in _WINS),
+                      key=lambda i: i["ended"] - i["started"], default=None)
+        if fastest and fastest not in selected:
+            selected.append(fastest)
         for results in (_LOSSES, _WINS):
             other = next((i for i in self.items if i["outcome"] in results), None)
             if other and other not in selected:
@@ -384,6 +463,7 @@ class Memories:
                 {
                     **_flag(a),
                     "endFrame": a["frame"],
+                    "elapsedSec": round(a["ended"] - a["started"]),
                     "myReview": a["review"][:200],
                     **({"revisit": a["revisit"]} if a.get("revisit") else {}),
                     "observed": [_brief(o) for o in focus],

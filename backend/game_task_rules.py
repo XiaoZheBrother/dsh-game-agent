@@ -18,13 +18,13 @@ def menu(scope_help=None):
         "可与 steps 同交。针对当前任务自己决定是否提前安排应变、谁负责、何时调整。"
         "do 为你确定的单个动作参数，命中直接执行；options 数组只授权 Qwen 在这些动作中判断，亦可不动或交还。"
         "命令变更后任务仍在，按新事件或条件上升沿触发。until 为提前结束条件。同名替换，revoke 收回。"
-        + ("\nscope 按任务委托。你给出 intent、when、durationMs、uses 和权限范围，"
+        + ("\nscope 按任务委托。你给出 intent、when、期限和权限范围，"
            "Qwen 到时独立判断具体动作与参数，也可维持原令或交还。无需预填动作坐标。"
            + scope_help if scope_help else "")
     )
 
 GUIDE = (
-    "\n单次 react 可能被后续新指令覆盖。tasks 独立于一条路线，在指定期限和次数内跨步骤有效。"
+    "\n单次 react 可能被后续新指令覆盖。tasks 独立于一条路线，在指定授权内跨步骤有效。"
     "intent 是任务目的，when、do 和 options 的动作参数语法沿用下方授权工具。"
     "执行方式互斥。可选 until 用事件或事实，先满足则终止，"
     "也可填 expect（公开事实比较式）和 checkMs（提交后观测多少毫秒），核对效果。"
