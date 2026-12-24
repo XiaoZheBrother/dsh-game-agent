@@ -252,6 +252,10 @@ def nearby_facilities(previous, current, tick):
             }
 
 
+def is_projectile(row):
+    return row.get("kind") == "aircraft" and row.get("type") in ("DMISL", "V3ROCKET", "CMISL")
+
+
 def own_projectiles(event, owned, player):
     """A roster delta is expendable only when every row is identifiable own ordnance."""
     ids = event.get("ids")
@@ -259,8 +263,7 @@ def own_projectiles(event, owned, player):
         return False
     for uid in ids:
         row = owned.get(str(uid))
-        if (not row or row.get("owner") != player or row.get("kind") != "aircraft"
-                or row.get("type") not in ("DMISL", "V3ROCKET", "CMISL")):
+        if not row or row.get("owner") != player or not is_projectile(row):
             return False
     return True
 

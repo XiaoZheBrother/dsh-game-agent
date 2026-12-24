@@ -29,6 +29,7 @@ from game_session_log import (
     step_history,
     summarize,
 )
+from game_survey import SearchJournal
 from ra2_travel import EVENTS, TRAVEL_TOOLS, expand_steps, subjects
 from game_operations import EVENTS as CAPACITY_EVENTS
 from ra2_operations import public_line
@@ -286,6 +287,8 @@ class CampaignTools:
                 more.update(self.viewer_book.lookup(query, params.get("page", 1)))
             return {"ownExperience": local, **more} if more else local
         if name == "map":
+            if params.get("missed") is True:
+                return self.game.timeline.coverage.recheck(sample.session, sample.tick)
             return self.game.timeline.read(params.get("center"), params.get("radius"))
         if name == "manual":
             return self.manual
@@ -367,7 +370,7 @@ def run_owned(args):
     from game_match_actor import ActorTurn
     from game_narration import Narration
     from game_senses import Follow, PlayerEyes
-    from ra2_realtime import Ra2, snapshot
+    from ra2_realtime import Ra2, is_projectile, snapshot
 
     root = args.output.resolve()
     root.mkdir(exist_ok=True, parents=True)
@@ -405,6 +408,7 @@ def run_owned(args):
     from game_world import SpatialHistory
 
     timeline = SpatialHistory()
+    search = SearchJournal(None, timeline.coverage, is_projectile) if mode == "campaign" else None
     restored = None
     if mode == "campaign" and binding:
         # Check the old asset and the pinned evidence before opening any writer,
@@ -424,6 +428,8 @@ def run_owned(args):
     history_path = root / "observations.jsonl.gz"
     damaged = []
     if binding and history_path.exists():
+        receipts_until = search.replay(journal) if search else None
+
         def boundary(_part):
             timeline.owned.clear()
             timeline.coverage.current.clear()
@@ -434,11 +440,15 @@ def run_owned(args):
             if (state.get("perspective") != "viewport" or state.get("frame") != meta["frame"]
                     or restored and state.get("player") != restored.player):
                 raise RuntimeError("Spatial history belongs to a different perspective or frame")
+            if receipts_until:
+                receipts_until(meta["at"], before_frame=meta["frame"])
             timeline.add(
                 binding["session"], meta["frame"], state["owned"].values(), state["entities"].values()
             )
         # Never infer a traversed edge across a disconnection.
         boundary(None)
+        if receipts_until:
+            receipts_until(float("inf"))
     trace = SessionLog(root, snapshot)
     for path in damaged:
         trace("recovery", {"at": time.time(), "truncated": path.name})
@@ -458,7 +468,11 @@ def run_owned(args):
     driver.timeline = timeline
     if restored:
         driver.expected_player = restored.player
-    rt = Runtime(driver, trace, args.sample_ms / 1000)
+    if search:
+        search.writer = trace
+    # The controller and recovery share a single write-through receipt observer.
+    journal_log = search or trace
+    rt = Runtime(driver, journal_log, args.sample_ms / 1000)
     driver.event_driven = driven
     eyes = PlayerEyes(
         rt, lambda: driver.optics.image(driver.page), root / "决策画面", trace, ocr=args.ocr
@@ -724,7 +738,7 @@ def run_owned(args):
                 tools,
                 root,
                 intro,
-                trace,
+                journal_log,
                 eyes=eyes,
                 focus=focus,
                 voice=voice,
@@ -745,7 +759,7 @@ def run_owned(args):
                 root,
                 intro,
                 tools,
-                trace,
+                journal_log,
                 eyes,
                 focus,
                 voice,

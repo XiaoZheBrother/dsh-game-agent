@@ -31,11 +31,132 @@ class ContactLog:
                 for (_, name, kind, rel), (start, end) in self.objects.items()]
 
 
+class SearchJournal:
+    """Observe durable dispatch evidence, never issue a command or assume a kill.
+
+    Object IDs are only a join key inside this match. A missed attempt is worth
+    distinguishing from both a camera order and an actual visit to a cell.
+    """
+
+    def __init__(self, writer, coverage, transient=None):
+        self.writer = writer
+        self.coverage = coverage
+        self.transient = transient
+        coverage.search = self
+        self.open = {}
+        self.last = {}
+        self.identities = {}
+        self.submitted = {}
+        self.pending = {}
+        self.visible = set()
+
+    @property
+    def later(self):
+        return self.writer.later
+
+    def __call__(self, stream, row):
+        self.writer(stream, row)  # Do not hide a write failure, even on a non-action.
+        if stream == "dispatch":
+            self.consume(row)
+
+    def replay(self, rows):
+        """Replay closed receipts as of each sample. Never write, retry or restore authority."""
+        it = iter(rows)
+        item = next(it, None)
+
+        def through(at, *, before_frame=None):
+            nonlocal item
+            while item is not None and item.get("at", 0) <= at:
+                # A fast command can share its timestamp with its first sighting.
+                # Keep the remaining journal in order until that observation exists.
+                if (before_frame is not None and item.get("at") == at
+                        and item.get("status") == "queued" and item.get("origin") == before_frame):
+                    break
+                self.consume(item)
+                item = next(it, None)
+        return through
+
+    def consume(self, row):
+        with self.coverage.lock:
+            key = row["key"]
+            if row["status"] == "queued":
+                request = row.get("request") or {}
+                params = request.get("params")
+                if not isinstance(params, dict):
+                    return
+                if request.get("method") == "look":
+                    self.open[key] = (None, xy(params) or xy({"cell": params}))
+                elif type(params.get("target")) in (str, int):
+                    uid = str(params["target"])
+                    if uid in self.last:
+                        self.open[key] = (uid, str(params.get("action") or request.get("method")))
+                return
+            if row["status"] != "closed" or key not in self.open:
+                return
+            uid, what = self.open.pop(key)
+            status = row["receipt"]["status"]
+            sent = status in ("submitted", "confirmed")
+            if uid is None:
+                if sent and what is not None:
+                    for item in self.pending.values():
+                        if tuple(item["sighting"][2:4]) == what:
+                            item["cameraOrders"] += 1
+                return
+            ref = (uid, what)
+            if uid not in self.last:
+                return
+            if sent:
+                self.pending.pop(ref, None)
+                self.submitted[ref] = key
+            elif status in ("not-sent", "rejected"):
+                self.pending.pop(ref, None)
+                self.pending[ref] = dict(order=key, status=status, sighting=self.last[uid],
+                                         previousSubmission=self.submitted.get(ref),
+                                         closest=None, cameraOrders=0)
+                if len(self.pending) > 16:
+                    self.pending.pop(next(iter(self.pending)))
+
+    def sample(self, tick, positions, on_screen, contacts, owned, owners):
+        now = {uid: [name, side, *point, tick] for uid, name, _, side, point in contacts}
+        identity = {uid: (name, kind, side, owners.get(uid))
+                    for uid, name, kind, side, _ in contacts}
+        # Invalidate open attempts too. An ID can be re-used or switch owners.
+        changed = (self.last.keys() & (set(on_screen) | owned.keys())) - now.keys()
+        changed.update(u for u in identity if u in self.identities and identity[u] != self.identities[u])
+        if changed:
+            for uid in changed:
+                del self.last[uid]
+                del self.identities[uid]
+            self.open = {k: v for k, v in self.open.items() if v[0] not in changed}
+            self.pending = {k: v for k, v in self.pending.items() if k[0] not in changed}
+            self.submitted = {k: v for k, v in self.submitted.items() if k[0] not in changed}
+        self.identities.update(identity)
+        self.last.update(now)
+        if self.pending and self.transient:
+            positions = {k: pos for k, pos in positions.items() if not self.transient(owned.get(k, {}))}
+        for ref, item in list(self.pending.items()):
+            uid = ref[0]
+            if uid not in self.last or (uid in now and uid not in self.visible):
+                del self.pending[ref]
+            elif uid in now:
+                item.update(sighting=now[uid], closest=None, cameraOrders=0)
+            elif positions and (not item["closest"] or item["closest"][0]):
+                x, y = item["sighting"][2:4]
+                d = min(max(abs(a-x), abs(b-y)) for a, b in positions.values())
+                if item["closest"] is None or d < item["closest"][0]:
+                    item["closest"] = [d, tick]
+        self.visible = set(now)
+
+    def missing(self):
+        return [v for (uid, _), v in self.pending.items() if uid not in self.visible]
+
+
 class Coverage:
     """Small, monotonic current-session sector ledger. Never add a visit from an order."""
     def __init__(self, span):
         self.span = span
         self.lock = RLock()
+        self.search = None
         self.session = None
         self.tick = -1
         self.passed = {}
@@ -48,11 +169,18 @@ class Coverage:
         self.moves = self.repeats = 0
         self.last_new = None
 
-    def update(self, session, tick, positions, on_screen, contacts):
+    def update(self, session, tick, positions, on_screen, contacts, *, owned=None, owners=None):
         with self.lock:
             if self.session not in (None, session) or tick < self.tick:
                 raise ValueError("Late or foreign coverage sample")
             self.tick, self.session = tick, session
+            if self.search is not None:
+                positions = dict(positions)
+                contacts = list(contacts)
+                self.search.sample(tick, positions, on_screen, contacts,
+                                   owned if owned is not None else dict.fromkeys(positions, {}),
+                                   owners or {})
+                positions = positions.items()
             new, origins = {}, {}
             for uid, point in positions:
                 zone = _tile(point, self.span)
@@ -78,6 +206,12 @@ class Coverage:
                 self.contacts[z, name] = tick
                 self.recent[name] = [*point, tick, relation, kind]
 
+    def recheck(self, session, tick):
+        with self.lock:
+            if self.session != session or self.tick > tick or self.search is None:
+                return {"available": False}
+            return {"asOf": self.tick, "missed": deepcopy(self.search.missing())}
+
     def read(self, session, tick, anchors):
         with self.lock:
             # An advisory turn can be working off an earlier frame.
@@ -94,6 +228,7 @@ class Coverage:
                     for z, names in anchors.items()
                 },
                 "recent": {kind: list(row) for kind, row in self.recent.items()},
+                "missed": deepcopy(self.search.missing()) if self.search else [],
             }
 
 
@@ -107,6 +242,7 @@ class Survey:
         self.shown = defaultdict(dict)
         self.supplement = {}
         self.ground = {}
+        self.missed = {}
         self.lock = RLock()
         for ref, item in attempts.items():
             for name, kind, side, start, end in item.get("contacts", ()):
@@ -187,6 +323,7 @@ class Survey:
             if not snap:
                 return {}
             visits, recent = snap.pop("visits"), snap.pop("recent")
+            missed = snap.pop("missed")
             previous = self.last.get(role, {})
             if previous.get("asOf", -1) >= snap["asOf"]:
                 return {}
@@ -194,6 +331,9 @@ class Survey:
             ground = self._ground(role, clock, counts,
                                   snap["passedSectors"] != previous.get("passedSectors"))
             self.last[role] = deepcopy(snap)
+            if missed != self.missed.get(role, []):
+                self.missed[role] = missed
+                snap["missed"] = deepcopy(missed)
             if ground and snap["passedSectors"]:
                 snap["sameGround"] = ground
             snap["sinceLast"] = [snap[n] - previous.get(n, 0)

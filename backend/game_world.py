@@ -41,7 +41,8 @@ class SpatialHistory:
             for cell in terrain:
                 if cell.get("observed") is True:
                     self.terrain[xy(cell)] = (cell["kind"], tick)
-            now = {str(obj["id"]): obj for obj in owned if obj.get("cell")}
+            roster = {str(obj["id"]): obj for obj in owned}
+            now = {uid: obj for uid, obj in roster.items() if obj.get("cell")}
             for uid, obj in now.items():
                 prev = self.owned.get(uid)
                 if not prev or prev["type"] != obj["type"]:
@@ -55,10 +56,12 @@ class SpatialHistory:
                     self.links[(z, y, obj["type"])] += 1
                     self.recent.append([z, y, obj["type"], tick])
             self.owned = now
+            visible = tuple(visible)
             self.visible = {str(e["id"]) for e in visible}
             self.coverage.update(session, tick, (
                 (uid, xy(obj)) for uid, obj in now.items() if obj.get("kind") != "building"
-            ), self.visible, visible_contacts(visible, now))
+            ), self.visible, visible_contacts(visible, roster), owned=roster,
+                owners={str(e["id"]): e.get("owner") for e in visible})
             for e in visible:
                 if e.get("cell") and str(e["id"]) not in now:
                     self.objects[str(e["id"])] = {
