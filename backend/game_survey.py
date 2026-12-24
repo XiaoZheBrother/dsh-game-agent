@@ -5,6 +5,7 @@ are labelled separately and stripped of target IDs before leaving the index.
 """
 from collections import defaultdict
 from copy import deepcopy
+from math import isfinite
 from threading import RLock
 
 from game_campaign_evidence import xy
@@ -42,6 +43,8 @@ class Coverage:
         self.contacts = {}
         self.recent = {}
         self.current = {}
+        self.entered_from = {}
+        self.returns = 0
         self.moves = self.repeats = 0
         self.last_new = None
 
@@ -50,13 +53,17 @@ class Coverage:
             if self.session not in (None, session) or tick < self.tick:
                 raise ValueError("Late or foreign coverage sample")
             self.tick, self.session = tick, session
-            new = {}
+            new, origins = {}, {}
             for uid, point in positions:
                 zone = _tile(point, self.span)
                 new[uid] = zone
                 if uid in self.current and zone != self.current[uid]:
                     self.moves += 1
                     self.repeats += zone in self.passed
+                    self.returns += zone == self.entered_from.get(uid)
+                    origins[uid] = self.current[uid]
+                elif uid in self.entered_from:
+                    origins[uid] = self.entered_from[uid]
                 if uid in on_screen:
                     self.screen[zone] = tick
             # Every member entering one sector in this sample saw the same
@@ -65,7 +72,7 @@ class Coverage:
                 if zone not in self.passed:
                     self.last_new = tick
                 self.passed[zone] = tick
-            self.current = new
+            self.current, self.entered_from = new, origins
             for _, name, kind, relation, point in contacts:
                 z = _tile(point, self.span)
                 self.contacts[z, name] = tick
@@ -80,6 +87,7 @@ class Coverage:
                 "asOf": self.tick, "sectorSize": self.span,
                 "passedSectors": len(self.passed), "newSectorFrame": self.last_new,
                 "crossings": self.moves, "toKnownSector": self.repeats,
+                "returnCrossings": self.returns, "contactPairs": len(self.contacts),
                 "visits": {
                     z: (self.passed.get(z), self.screen.get(z),
                         {k: self.contacts[z, k] for k in names if (z, k) in self.contacts})
@@ -98,6 +106,7 @@ class Survey:
         self.last = {}
         self.shown = defaultdict(dict)
         self.supplement = {}
+        self.ground = {}
         self.lock = RLock()
         for ref, item in attempts.items():
             for name, kind, side, start, end in item.get("contacts", ()):
@@ -157,7 +166,20 @@ class Survey:
             shown[z] = snap["asOf"]
         return result
 
-    def update(self, role, tick):
+    def _ground(self, role, clock, counts, changed):
+        """Measure over real observed time, across plan changes and task renewals."""
+        if type(clock) not in (float, int) or not isfinite(clock):
+            self.ground.pop(role, None)
+            return None
+        prior = self.ground.get(role)
+        if changed or not prior or clock < prior[2]:
+            self.ground[role] = clock, counts, clock
+            return None
+        start, baseline, _ = prior
+        self.ground[role] = start, baseline, clock
+        return [round(clock - start, 2), *(a - b for a, b in zip(counts, baseline))]
+
+    def update(self, role, tick, *, clock=None):
         if role not in ("front", "intel", "strategy"):
             return {}
         with self.lock:
@@ -168,7 +190,12 @@ class Survey:
             previous = self.last.get(role, {})
             if previous.get("asOf", -1) >= snap["asOf"]:
                 return {}
+            counts = snap["toKnownSector"], snap.pop("returnCrossings"), snap.pop("contactPairs")
+            ground = self._ground(role, clock, counts,
+                                  snap["passedSectors"] != previous.get("passedSectors"))
             self.last[role] = deepcopy(snap)
+            if ground and snap["passedSectors"]:
+                snap["sameGround"] = ground
             snap["sinceLast"] = [snap[n] - previous.get(n, 0)
                                  for n in ("passedSectors", "crossings", "toKnownSector")]
             if recent:

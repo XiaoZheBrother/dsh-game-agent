@@ -36,6 +36,7 @@ PROTOCOL = (
 SURVEY = (
     "\n地图记录只含自己走过和当时屏幕所见。survey 是本局轨迹，分区坐标为格坐标整除 sectorSize。"
     "sinceLast=[新增区数,跨区次数,其中进入已走区次数]；newSectorFrame 是最近拓展的帧。"
+    "sameGround=[本角色观测己方足迹未扩展的秒数,期间跨入旧区次数,其中同一单位A到B再回A次数,新见的区域和型号组合数]。按单位计，编队、护航或防守也会产生往返。"
     "observedByType 是本局各型号的最近目击 [型号,x,y,帧,当时关系,类别]。"
     "pastAreas=[区x,区y,旧局型号,本局己方经过帧,经过时在镜头内的帧,同区本局最近目击{型号:帧}]，缺项表示暂无记录。"
     "旧区域超过六处时，末两处随足迹扩展轮换，展示顺序不表示行动优先级。"
@@ -520,7 +521,7 @@ class CampaignMemory:
             if self.survey and sample.session == self.session and not sample.world.get("terminal"):
                 if packet.get("survey", {}).get("asOf", -1) > sample.tick:
                     packet.pop("survey", None)
-                if report := self.survey.update(role, sample.tick):
+                if report := self.survey.update(role, sample.tick, clock=getattr(sample, "clock", None)):
                     packet["survey"] = report
             cue = self.near(role, sample, packet)
             if cue:

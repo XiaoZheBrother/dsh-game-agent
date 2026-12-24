@@ -107,3 +107,51 @@ def test_alternating_context_does_not_mutate_the_ledger_or_reintroduce_old_types
     assert snap["observedByType"] == [["0", 1, 0, 2, "enemy", "unit"]]
     assert log.read("b", 2, survey.sectors)["visits"][(0, 0)] == (2, 2, {"0": 2})
     assert len(set(tuple(v[:2]) for v in snap["pastAreas"])) == 6
+
+
+def test_same_ground_spans_changed_orders_but_counts_new_local_observations():
+    ledger = Coverage(10)
+    survey = Survey({}, ledger, "s")
+
+    def step(tick, x, visible=()):
+        units = [] if x is None else [("a", (x, 1))]
+        ledger.update("s", tick, units, set(), visible)
+
+    step(1, 1)
+    survey.update("front", 1, clock=5)
+    step(5, 11)
+    assert "sameGround" not in survey.update("front", 5, clock=20)
+    step(8, 12)
+    survey.update("intel", 8, clock=30)
+    contact = ("z", "kind1", "vehicle", "enemy", (19, 1))
+    step(10, 1, [contact])
+    # Two roles first learned the footprint at different times.
+    assert survey.update("front", 10, clock=40)["sameGround"] == [20, 1, 1, 1]
+    assert survey.update("intel", 10, clock=40)["sameGround"] == [10, 1, 1, 1]
+    assert survey.update("front", 9, clock=100) == {}
+    assert survey.update("front", 10, clock=100) == {}
+    step(11, 11, [contact, ("another", *contact[1:])])
+    assert survey.update("front", 11, clock=62)["sameGround"] == [42, 2, 2, 1]
+    step(12, None)
+    step(13, 1)
+    assert survey.update("front", 13, clock=80)["sameGround"] == [60, 2, 2, 1]
+    step(14, 11)
+    assert survey.update("front", 14, clock=85)["sameGround"] == [65, 3, 2, 1]
+    step(15, 21)
+    assert "sameGround" not in survey.update("front", 15, clock=90)
+    step(16, 21)
+    assert survey.update("front", 16, clock=100)["sameGround"] == [10, 0, 0, 0]
+    assert "sameGround" not in survey.update("intel", 16, clock=103)
+    assert "sameGround" not in survey.update("strategy", 16)
+
+
+def test_no_duration_without_clock_or_after_clock_rewind():
+    ledger = Coverage(2)
+    survey = Survey({}, ledger, "s")
+    for tick, clock in enumerate([None, 25, 24, float("nan"), 60, 65], 1):
+        ledger.update("s", tick, [("u", (1, 1))], set(), [])
+        result = survey.update("front", tick, clock=clock)
+        if tick <= 5:
+            assert "sameGround" not in result
+        else:
+            assert result["sameGround"] == [5, 0, 0, 0]
