@@ -96,6 +96,8 @@ class Survey:
         self.coverage = coverage
         self.by_sector = defaultdict(list)
         self.last = {}
+        self.shown = defaultdict(dict)
+        self.supplement = {}
         self.lock = RLock()
         for ref, item in attempts.items():
             for name, kind, side, start, end in item.get("contacts", ()):
@@ -136,6 +138,25 @@ class Survey:
                 break
         return cells
 
+    def _window(self, role, ranked, snap, previous):
+        """Keep four prominent locations; cover the long tail as exploration advances."""
+        if len(ranked) <= 6:
+            return ranked
+        prominent = ranked[:4]
+        shown = self.shown[role]
+        keep = self.supplement.get(role, ())
+        if snap["passedSectors"] != previous.get("passedSectors"):
+            keep = ()
+        other = [z for z in keep if z not in prominent]
+        if len(other) < 2:
+            pool = (z for z in ranked[4:] if z not in other)
+            other.extend(sorted(pool, key=lambda z: shown.get(z, -1))[:2 - len(other)])
+        self.supplement[role] = other
+        result = prominent + other
+        for z in result:
+            shown[z] = snap["asOf"]
+        return result
+
     def update(self, role, tick):
         if role not in ("front", "intel", "strategy"):
             return {}
@@ -163,7 +184,8 @@ class Survey:
                             -(screen if screen is not None else -1))
                 zones = sorted(self.ordered, key=priority, reverse=True)
                 snap["pastAreas"] = [
-                    [*z, self.sectors[z], *visits[z]] for z in zones[:6]
+                    [*z, list(self.sectors[z]), *visits[z]]
+                    for z in self._window(role, zones, snap, previous)
                 ]
             return snap
 

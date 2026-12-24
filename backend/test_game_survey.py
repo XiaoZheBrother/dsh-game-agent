@@ -61,3 +61,49 @@ def test_single_repeat_in_a_crowded_zone_does_not_imply_other_types_seen():
     assert snap["pastAreas"][0] == [0, 0, ["A", "B"], 101, 101, {"A": 101}]
     assert len(snap["pastAreas"]) == 6
     assert Survey({}, log, "new").update("front", 101)["passedSectors"] == 1
+
+
+def test_repeating_landmarks_do_not_hide_the_rest_of_the_archive():
+    log = Coverage(8)
+    rows = [["X", "vehicle", "unknown", [8*i, 1, i], [8*i, 1, i]] for i in range(15)]
+    survey = Survey({"one": {"contacts": rows}, "two": {"contacts": rows[:4]}}, log, "new")
+
+    def read(role, when):
+        view = survey.update(role, when)["pastAreas"]
+        keys = [tuple(row[:2]) for row in view]
+        assert len(view) == len(set(keys)) == 6
+        assert set(keys[:4]) == {(i, 0) for i in range(4)}
+        return keys
+
+    log.update("new", 20, [("u", (1, 100))], set(), [])
+    start = read("front", 20)
+    # Polling, old submissions or waiting cannot churn the historical context.
+    log.update("new", 30, [("u", (1, 101))], set(), [])
+    assert read("front", 30) == start
+    found = set(start)
+    for i in range(1, 7):
+        log.update("new", 30+i, [("u", (1+8*i, 101))], set(), [])
+        found.update(read("front", 30+i))
+    assert found == set(survey.ordered)
+    # Another role has independent history even if it first looks much later.
+    assert read("intel", 36) == start
+    assert survey.update("front", 35) == {}
+    assert survey.update("strategy", 36)["pastAreas"][0][5] == {}
+    log.update("new", 51, [("u", (1, 100))], set(), [])
+    assert read("intel", 51) == start
+    assert len(survey.archive(kind="X", limit=100)) == 15
+
+
+def test_alternating_context_does_not_mutate_the_ledger_or_reintroduce_old_types():
+    log = Coverage(5)
+    old = [[str(i), "unit", "unknown", [i*5, 0, i], [i*5, 0, i]] for i in range(8)]
+    survey = Survey({"a": {"contacts": old}}, log, "b")
+    log.update("b", 1, [], set(), [])
+    before = survey.update("front", 1)["pastAreas"]
+    before[0][2].append("invented")
+    log.update("b", 2, [("p", (1, 0))], {"p"}, [("now", "0", "unit", "enemy", (1, 0))])
+    snap = survey.update("front", 2)
+    assert all(x[2] == [str(x[0])] for x in snap["pastAreas"])
+    assert snap["observedByType"] == [["0", 1, 0, 2, "enemy", "unit"]]
+    assert log.read("b", 2, survey.sectors)["visits"][(0, 0)] == (2, 2, {"0": 2})
+    assert len(set(tuple(v[:2]) for v in snap["pastAreas"])) == 6

@@ -38,6 +38,7 @@ SURVEY = (
     "sinceLast=[新增区数,跨区次数,其中进入已走区次数]；newSectorFrame 是最近拓展的帧。"
     "observedByType 是本局各型号的最近目击 [型号,x,y,帧,当时关系,类别]。"
     "pastAreas=[区x,区y,旧局型号,本局己方经过帧,经过时在镜头内的帧,同区本局最近目击{型号:帧}]，缺项表示暂无记录。"
+    "旧区域超过六处时，末两处随足迹扩展轮换，展示顺序不表示行动优先级。"
     "经过或移镜都不代表已搜完。previousSightings 是旧局，then 每项为 [attempt,型号集合,关系集合,"
     "一个实测样本[型号,类别,关系,x,y,帧]]。unknown 不能据此判断敌我。"
     "可用 recall(topic=campaign,sightings=true) 查询，可附 type 型号或 center:{x,y}。"
