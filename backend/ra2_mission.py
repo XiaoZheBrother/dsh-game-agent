@@ -1,5 +1,6 @@
 """Project a player's live permissions onto RA2 controls, without choosing a tactic."""
 
+import game_formation
 from ra2_attention import entities, distance
 from ra2_travel import cell
 from game_task_rules import AmbiguousScope, destinations
@@ -24,6 +25,15 @@ HELP = (
     "中途改攻不算到达，点全部走完即交还。journey 记录进度。未设置 visitRadius 时不触发自主走点。"
     "本游戏 reconsiderOn 支持 damage（可行动成员受击）。"
     "只认当前能确认的可见敌人。半径约束每次点选，不保证游戏寻路或追击范围。"
+    "\n可选：group 加 minMembers:正整数，减员后原成员仍够数才延续，仍需余部全体可见；不足则交还。"
+    "opportunity 可加 scope.escort:{peers:[另组己方ID],maxGap, resumeGap?,apartActions?,rally?}。"
+    "本组各成员到最近参照成员的最大格距超过 maxGap 报脱节，回到 resumeGap 内恢复。只读参照组。"
+    "不写 apartActions 仅通知，写了则脱节时仅可选其中原已授权的动作，[]暂停，参照不明也暂停。"
+    "rally:true 允许脱节时仅向当时的参照位置移动，须已授权移动且不填固定点。"
+    "\n独立增援任务用 opportunity，scope 用 reinforcements:{types:[型号],center:{x,y},radius,limit,locate?}"
+    "代替 units，另给 actions、radius、destinations。只接登记后首次在指定范围新出现的己方机动成员，"
+    "最多 limit 名，逐个给副官一次从指定点选 move/attack-move 或放弃的机会。"
+    "默认等待可见，locate:true 才允许为该次派遣切镜复核。新增在册不证明生产来源，提交不等于抵达。"
 )
 
 
@@ -44,13 +54,23 @@ def _position(value):
 
 
 def groups(scope, rule, allowed):
-    if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes", "targetKinds", "destinations", "visitRadius", "reference"}:
+    if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes", "targetKinds", "destinations",
+                       "visitRadius", "reference", "minMembers", "escort", "reinforcements"}:
         raise ValueError("unknown scope field")
     units, actions = scope.get("units"), scope.get("actions")
-    if not _distinct(units) or len(units) > 64:
-        raise ValueError("expected distinct explicitly controlled members")
     if not _distinct(actions) or not set(actions) <= allowed:
         raise ValueError("expected distinct allowed actions")
+    intake = "reinforcements" in scope
+    if intake:
+        if (rule.get("event") != EVENT or rule.get("afterDirect", "yield") != "yield"
+                or "destinations" not in scope or set(actions) - TRAVEL
+                or scope.keys() - {"reinforcements", "actions", "radius", "destinations", "reference"}):
+            raise ValueError("reinforcements require separate opportunity, travel and explicit destinations")
+        selector = game_formation.Intake.compile(scope["reinforcements"], _position)
+        scope = dict(scope, units=[], _intake=selector)
+    elif not _distinct(units) or len(units) > 64:
+        raise ValueError("expected distinct explicitly controlled members")
+    game_formation.check_minimum(scope)
     if RANGED.intersection(actions):
         if type(scope.get("radius")) is not int or not 1 <= scope["radius"] <= 65535:
             raise ValueError("ranged actions need positive radius")
@@ -64,8 +84,22 @@ def groups(scope, rule, allowed):
     if points is not None:
         if not TRAVEL.intersection(actions):
             raise ValueError("destinations require a movement action")
+        if intake and len(points) * len(actions) > 16:
+            raise ValueError("too many reinforcement destinations for one ballot")
         scope = dict(scope, destinations=points)
     mode = scope.get("mode", "group")
+    if "escort" in scope:
+        link = scope["escort"]
+        if rule.get("event") != EVENT or not isinstance(link, dict):
+            raise ValueError("escort requires an opportunity scope")
+        if link.get("rally") and (points or not isinstance(link.get("apartActions"), list)
+                                  or not any(a in TRAVEL for a in link["apartActions"] if isinstance(a, str))):
+            raise ValueError("rally requires movement in apartActions instead of fixed destinations")
+        if isinstance(link.get("apartActions"), list):
+            choices = [a for a in link["apartActions"] if isinstance(a, str)]
+            slots = len(link["peers"]) if link.get("rally") and isinstance(link.get("peers"), list) else len(points or ())
+            if sum((slots or 4) if a in TRAVEL else 1 for a in choices) > 16:
+                raise ValueError("too many separated actions for a ballot")
     for field in ("targetTypes", "targetKinds"):
         if field in scope and ("attack" not in actions or not _distinct(scope[field])):
             raise ValueError(field + " requires attack and distinct target values")
@@ -77,9 +111,10 @@ def groups(scope, rule, allowed):
         if len(points)*len(set(actions) & TRAVEL) + int("attack" in actions) > 16:
             raise ValueError("too many waypoint actions for a ballot")
         scope = dict(scope, _journey=Waypoints(tuple(points), radius))
-    if rule.get("event") == EVENT and (("attack" not in actions and "_journey" not in scope)
+    if rule.get("event") == EVENT and (("attack" not in actions and "_journey" not in scope
+                                          and not intake and not scope.get("escort", {}).get("apartActions"))
                                          or mode not in ("group","available")):
-        raise ValueError("opportunity requires attack or a visitRadius task and group or available")
+        raise ValueError("opportunity needs attack, visitRadius, apartActions or reinforcements and group or available")
     if mode in ("group","available"):
         return [scope]
     if mode != "affected" or "event" not in rule:

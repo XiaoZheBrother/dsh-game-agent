@@ -16,6 +16,7 @@ from pathlib import Path
 import game_conditions
 import ra2_attention
 import ra2_delegation
+import ra2_mission
 import ra2_selection
 import ra2_travel
 from game_adapter import Ra2Adapter
@@ -447,6 +448,10 @@ def dispatch_plan(request, origin):
     if method == "evacuate" and p.get("building"):
         units.add(str(p["building"]))
     claims = frozenset("entity:" + uid for uid in units)
+    if request.get("locateNew"):
+        # A possible pan remains a camera barrier. Preserve the member claims
+        # for cancellation, direct-order priority and the single-use ledger.
+        return Plan(replaces=claims)
     return Plan(claims, replaces=claims)
 
 
@@ -741,8 +746,32 @@ class Ra2:
             ):
                 return {"status": "not-sent", "reason": "condition no longer holds"}
             own, visible = indexes(v)
-            ra2_delegation.preflight(request, v)
+            locate_new = request.get("locateNew") is True
+            if locate_new and not (getattr(remaining_ms, "delegated", False) and request.get("delegated")):
+                raise ValueError("incoming member focus needs an active delegated ballot")
+            ra2_delegation.preflight(request, v, locating=locate_new)
             ra2_attention.check_members(request, v)
+            if locate_new and (uid := p["units"][0]) not in visible:
+                position = ra2_mission._position(own[uid]["cell"])
+                focusing = True
+                focus = self._write(origin.session, "look", {"cell": position}, remaining_ms)
+                focusing = False
+                if focus.get("status") != "confirmed":
+                    return {**focus, "status": focus.get("status") if focus.get("status") in
+                            ("not-sent", "rejected") else "unknown", "focus": focus,
+                            "operation": {"status": "not-sent"},
+                            "reason": focus.get("reason", "incoming member focus not confirmed")}
+                before_tick = v["frame"]
+                v = self.check.read("observe")
+                if (v.get("sessionId") != origin.session or not same_player(v)
+                        or v.get("frame", -1) < max(before_tick, focus.get("frame", 0))
+                        or preflight(v)):
+                    raise ValueError("incoming mandate changed during focus")
+                # Even a confirmed camera movement is not visibility or a movement receipt.
+                ra2_delegation.preflight(request, v)
+                own, visible = indexes(v)
+                if request.get("when") and not self.ready(request["when"], Sample(origin.session, v["frame"], v)):
+                    raise ValueError("condition no longer holds after incoming focus")
             if request.get("locate"):
                 self.validate_extensions(request)
                 key = p["unit"]

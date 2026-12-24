@@ -605,6 +605,9 @@ class Runtime:
                             "preflight observation superseded" if superseded else self.interruption(job)
                         )
                 remaining.check_sample = check_sample
+                # Only an actual revocable writer job can carry an adapter-side
+                # observation privilege. It cannot be supplied in an actor's steps.
+                remaining.delegated = bool(job.clearance)
 
             if self.end.is_set():
                 result = {"status": "not-sent", "reason": "session finished"}

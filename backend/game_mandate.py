@@ -56,7 +56,7 @@ GUIDE = (
     '见到回执后可重新授权。希望原托管继续时，在其 when 内加 afterDirect:"continue"。'
     '\n只有上述 opportunity+scope 在 lifetime:"session" 时还可省略 uses，跨命令持续到你收回、'
     'until 命中、本地交还、失去成员或本局会话结束。无需定期续签，不能跨局或重连。'
-    '不同编队用不同 id，同名重授才会更换名单，不自动拉入新成员。'
+    '不同编队用不同 id，普通编队同名重授才会更换名单，不自动拉入新成员。'
     '可在 when 加 reconsiderOn 事件名数组，当前可行动成员发生指定事件时可重新判断。'
     'leftMs 或 leftUses 为 null 表示未另限，eligibleNow 为当前可选范围，covered 仅表示已交本地处理。'
 )

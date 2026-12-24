@@ -137,7 +137,7 @@ class EntryTests(unittest.TestCase):
         self.assertIn("new", current)
 
     def test_no_mixing_old_modules_digests_or_session_modes(self):
-        for name in ("ra2_crew", "game_supply", "game_principles", "game_ballot_replay",
+        for name in ("ra2_crew", "game_supply", "game_principles", "game_ballot_replay", "game_formation",
                      "game_operations", "ra2_operations"):
             with patch.dict(sys.modules, {name: SimpleNamespace(__file__=str(self.root / (name + ".py")))}):
                 with self.assertRaisesRegex(RuntimeError, "Mixed game backends"):

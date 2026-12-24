@@ -3,6 +3,7 @@
 from copy import deepcopy
 import ra2_mission
 import game_mandate
+import game_formation
 from game_control import Subject
 from game_local_ballot import CommandLabels
 from ra2_attention import entities, distance, Priorities
@@ -75,6 +76,13 @@ def present(packet):
         facts["最近提交过的命令_未必仍有效"] = packet["lastOrders"]
     if "scope" in packet:
         facts["本次范围"] = {k: v for k, v in packet["scope"].items() if k != "units"}
+        if cohesion := packet["scope"].get("cohesion"):
+            facts["协同"] = {"together":"范围内", "apart":"已脱节", "unknown":"位置未确认",
+                             "lost":"参照组已离队"}[cohesion["state"]] + "，参照成员只读"
+        if intake := packet["scope"].get("intake"):
+            facts["新增接管"] = "只派遣本次列出的成员，移动提交不证明到达"
+            if set(intake["awaitingView"]).intersection(mine):
+                facts["可见性"] = "已授权为这次派遣定位，切镜后仍须核实"
         if "radius" in packet["scope"]:
             facts["格距"] = "约束点选，不代表可达或安全"
     if packet.get("change"):
@@ -141,14 +149,26 @@ def identities(view, params, *, require_visible):
     return bound
 
 
-def preflight(request, view):
+def _check_actors(view, params, *, allow_locate=False):
+    """A locator can inspect an owned identity; the native order still needs visibility."""
+    if allow_locate:
+        if (params.get("action") not in ra2_mission.TRAVEL or len(params["units"]) != 1
+                or params.keys() != {"action", "units", "cell"}):
+            raise ValueError("locator is only valid for a single incoming member's movement")
+        uid = params["units"][0]
+        if uid not in entities(view, "entities"):
+            return identities(view, params, require_visible=False)
+    return identities(view, params, require_visible=True)
+
+
+def preflight(request, view, *, locating=False):
     if "delegated" not in request:
         return
     params = request["params"]
     if (
         request["method"] != "order-group"
         or params["action"] not in VERBS
-        or identities(view, params, require_visible=True) != request["boundMembers"]
+        or _check_actors(view, params, allow_locate=locating) != request["boundMembers"]
     ):
         raise ValueError("local delegation is no longer applicable")
 
@@ -173,12 +193,85 @@ class Field:
     def member_handles(binding):
         return binding[0]["units"]
 
+    @staticmethod
+    def tracked_handles(binding):
+        scope = binding[0]
+        return [*scope["units"], *scope["_escort"].peers] if "_escort" in scope else scope["units"]
+
+    formation_distance = staticmethod(distance)
+
+    @staticmethod
+    def initial_losses(binding):
+        return binding[0].get("_lostAtStart")
+
+    @staticmethod
+    def public_roster(sample):
+        mine = entities(sample.world, "owned")
+        seen = entities(sample.world, "entities")
+
+        def newcomer(uid):
+            try:
+                obj = mine[uid]
+                subject = _alive(mine, uid)
+                if (subject.owner != sample.world.get("player") or subject.kind == "building"
+                        or subject.relation != "self" or (uid in seen and _alive(seen, uid) != subject)):
+                    return None
+                return game_formation.Newcomer(vars(subject), subject.type, ra2_mission._position(obj["cell"]), sample.tick)
+            except (KeyError, TypeError, ValueError):
+                return None
+
+        return mine.keys() | seen.keys(), newcomer
+
+    @staticmethod
+    def _measure(scope, sample):
+        mine = entities(sample.world, "owned")
+        seen = entities(sample.world, "entities")
+        points = {}
+        for uid in (*scope["units"], *scope["_escort"].peers):
+            try:
+                points[uid] = ra2_mission._position(mine[uid]["cell"])
+            except (KeyError, TypeError, ValueError):
+                pass
+
+        def valid(uid, identity):
+            try:
+                return (vars(_alive(mine, uid)) == identity and identity["owner"] == sample.world["player"]
+                        and (uid not in seen or vars(_alive(seen, uid)) == identity))
+            except (KeyError, TypeError, ValueError):
+                return False
+
+        return scope["_escort"].measure(scope["units"], points, valid, distance)
+
+    @classmethod
+    def update_escort(cls, binding, sample):
+        scope = binding[0]
+        if (link := scope.get("_escort")) and link.update(cls._measure(scope, sample)):
+            return link.public()
+
     def bind_scope(self, scope, rule, origin, current):
         bindings = []
-        for data in ra2_mission.groups(scope, rule, self.actions):
-            bound = identities(origin.world, data, require_visible=False)
-            if bound != identities(current.world, data, require_visible=False):
+
+        def unchanged(ids):
+            selected = dict(units=ids)
+            original = identities(origin.world, selected, require_visible=False)
+            if original != identities(current.world, selected, require_visible=False):
                 raise ValueError("members changed during deliberation")
+            return original
+
+        for data in ra2_mission.groups(scope, rule, self.actions):
+            if "escort" in data:
+                data = dict(data, _escort=game_formation.Escort.compile(data, unchanged))
+            if "minMembers" in data:
+                original = identities(origin.world, data, require_visible=False)
+                (data, bound), lost = self.narrow_scope((data, original), current)
+                if not game_formation.viable(data, len(bound)):
+                    raise ValueError("insufficient remaining members")
+                if lost:
+                    data["_lostAtStart"] = lost
+            else:
+                bound = unchanged(data["units"])
+            if link := data.get("_escort"):
+                link.update(self._measure(data, current))
             bindings.append((data, bound))
         return bindings
 
@@ -186,6 +279,8 @@ class Field:
     def remaining_scope(scope, bindings, dropped):
         if bindings and (route := bindings[0][0].get("_journey")):
             scope = dict(scope, journey=deepcopy(route.public()))
+        if bindings and (link := bindings[0][0].get("_escort")):
+            scope = dict(scope, cohesion=link.public())
         return dict(scope, units=[i for n,(_,bound) in enumerate(bindings) if n not in dropped for i in bound])
 
     @staticmethod
@@ -214,7 +309,14 @@ class Field:
     def submitted_scope(binding, job):
         if route := binding[0].get("_journey"):
             params = job.request["params"]
-            route.acknowledge(job.key, job.last_known_tick, params["units"], params.get("cell"))
+            members = params["units"]
+            if "minMembers" in binding[0]:
+                # A loss can occur between a final native review and its receipt.
+                # Only trim the tracking list. Never rewrite the submitted order.
+                members = [uid for uid in members if uid in binding[1]]
+                if not game_formation.viable(binding[0], len(members)):
+                    return
+            route.acknowledge(job.key, job.last_known_tick, members, params.get("cell"))
 
     @staticmethod
     def yield_scope(binding, receipts):
@@ -223,15 +325,17 @@ class Field:
         hits = {uid: receipts["entity:" + uid] for uid in bound if "entity:" + uid in receipts}
         if not hits:
             return binding, [], []
-        keep = {i: v for i, v in bound.items() if i not in hits} if scope.get("mode") == "available" else {}
-        remaining = (dict(scope, units=list(keep)), keep) if keep else None
+        keep = {i: v for i, v in bound.items() if i not in hits} if game_formation.flexible(scope) else {}
+        if not game_formation.viable(scope, len(keep)):
+            keep = {}
+        remaining = game_formation.retain(binding, keep) if game_formation.viable(scope, len(keep)) else None
         return remaining, [i for i in bound if i not in keep], sorted(set(hits.values()))
 
     @staticmethod
     def narrow_scope(binding, sample):
         """Forget any departed ID permanently. Hidden and still owned is not lost."""
         scope, bound = binding
-        if scope.get("mode") != "available":
+        if not game_formation.flexible(scope):
             return binding, []
         mine = entities(sample.world, "owned")
         keep, removed = {}, []
@@ -243,11 +347,63 @@ class Field:
             except (KeyError, TypeError, ValueError):
                 pass
             removed.append(uid)
-        return (dict(scope, units=list(keep)), keep), removed
+        return game_formation.retain(binding, keep), removed
 
     @staticmethod
-    def _visible(binding, sample):
+    def intake(binding):
+        return binding[0].get("_intake")
+
+    @staticmethod
+    def admit(binding, arrivals):
         scope, bound = binding
+        for uid, fresh in arrivals.items():
+            scope["_intake"].admitted[uid] = fresh
+            bound[uid] = fresh.identity
+        scope["units"] = list(bound)
+
+    @staticmethod
+    def intake_view(binding, sample):
+        scope, bound = binding
+        return scope["_intake"].public(bound, entities(sample.world, "entities"))
+
+    @staticmethod
+    def _arrivals(scope, bound, sample):
+        """Separate new-member votes. Later arrivals never change the outgoing batch."""
+        seen = entities(sample.world, "entities")
+        pinned = scope["_intake"].reserved
+        for uid, identity in bound.items():
+            if pinned in bound and uid != pinned:
+                continue
+            hidden = uid not in seen
+            if hidden and not scope["_intake"].locate:
+                continue
+            row = dict(scope, units=[uid], _locateNew=scope["_intake"].locate)
+            try:
+                if identities(sample.world, row, require_visible=not hidden) != {uid: identity}:
+                    continue
+                origin = ra2_mission._points(row, sample.world)
+                if any(ra2_mission._dest(row, point, origin) for point in row["destinations"]):
+                    return row
+            except (ValueError, TypeError, KeyError):
+                continue
+
+    @classmethod
+    def _visible(cls, binding, sample):
+        scope, bound = binding
+        if "_intake" in scope:
+            return cls._arrivals(scope, bound, sample)
+        if link := scope.get("_escort"):
+            state, _, positions, _ = cls._measure(scope, sample)
+            actions = link.actions(scope["actions"], state)
+            if link.rally:
+                if state == "apart":
+                    points = list({(v["x"], v["y"]): v for v in positions.values()}.values())
+                    scope = dict(scope, destinations=points)
+                else:
+                    actions = [a for a in actions if a not in ra2_mission.TRAVEL]
+            scope = dict(scope, actions=actions, _apart=state == "apart" and link.allowed is not None)
+            if not actions:
+                return None
         if scope.get("mode") == "available":
             seen = entities(sample.world, "entities")
             visible = []
@@ -271,7 +427,19 @@ class Field:
         if not scope:
             return {}
         result = ra2_mission.choices(scope, sample.world)
-        if (route := scope.get("_journey")) and route.offered():
+        if "_intake" in scope:
+            result["@arrival"] = tuple(scope["units"])
+        if scope.get("_apart"):
+            actions = set(scope["actions"]) - {"attack"}
+            if actions - ra2_mission.TRAVEL:
+                result["@apart"] = tuple(scope["units"])
+            if actions.intersection(ra2_mission.TRAVEL):
+                points = ra2_mission._points(scope, sample.world)
+                if "destinations" not in scope or any(
+                        ra2_mission._dest(scope, p, points) for p in scope["destinations"]):
+                    result["@regroup"] = tuple(scope["units"])
+        if ((route := scope.get("_journey")) and route.offered()
+                and ra2_mission.TRAVEL.intersection(scope["actions"])):
             points = ra2_mission._points(scope, sample.world)
             for i, p in enumerate(route.points):
                 if ra2_mission._dest(scope, p, points):
@@ -288,6 +456,13 @@ class Field:
     @staticmethod
     def covered(inquiry):
         return [cmd["params"]["target"] for _,cmd,_ in inquiry.commands.values() if "target" in cmd["params"]]
+
+    @staticmethod
+    def point_changed(binding, command):
+        escort = binding[0].get("_escort")
+        params = command["params"]
+        return (escort and escort.rally and escort.state == "apart"
+                and params["action"] in ra2_mission.TRAVEL and params["cell"] not in escort.positions.values())
 
     @staticmethod
     def brief_order(claim, job):
@@ -307,12 +482,21 @@ class Field:
         if not scope:
             return
         for params in ra2_mission.proposals(scope, event, sample, before, 16):
-            ident = identities(sample.world, params, require_visible=True)
-            yield dict(method="order-group", params=params, boundMembers=ident)
+            locate = scope.get("_locateNew", False)
+            ident = _check_actors(sample.world, params, allow_locate=locate)
+            yield dict(method="order-group", params=params, boundMembers=ident,
+                       **({"locateNew": True} if locate else {}))
 
     @classmethod
     def within_scope(cls, binding, command, event, sample):
         scope, bound = binding
+        if "_escort" in scope or "_intake" in scope:
+            selected = cls._visible(binding, sample)
+            if not selected:
+                return False
+            scope = selected
+        if command.get("locateNew") and not ("_intake" in scope and scope["_intake"].locate):
+            return False
         if (event.get("kind")==game_mandate.EVENT and command["params"].get("action")!="attack"
                 and not set(cls.opportunities(binding, sample)).intersection(event["ids"])):
             return False
@@ -336,7 +520,8 @@ class Field:
             + ",".join(sorted(self.actions))
             + "。move、attack-move 另写 cell:{x,y}；attack 另写可见目标 target ID，"
             "或仅在 contact 触发时写 targetOwner 数字限定新出现对象的所有者。其余动作不加参数。"
-            "登记与执行都核对身份；执行者须在视野内。只有 scope.mode=available 明确允许可用子集。不代移镜。事件范围 "
+            "登记与执行都核对身份；执行者须在视野内。只有 scope.mode=available 允许按可用子集行动。"
+            "除显式授权增援定位外不代移镜。事件范围 "
             + ",".join(sorted(self.events))
             + "。"
         )
@@ -378,7 +563,8 @@ class Field:
     def owned(binding, sample):
         cmd, scope = binding
         try:
-            return bool(cmd["units"]) and scope == identities(sample.world, cmd, require_visible=False)
+            return (game_formation.viable(cmd, len(cmd["units"]))
+                    and scope == identities(sample.world, cmd, require_visible=False))
         except (TypeError, ValueError, KeyError):
             return False
 
@@ -408,7 +594,8 @@ class Field:
     @staticmethod
     def valid(command, sample):
         try:
-            if identities(sample.world, command["params"], require_visible=True) == command["boundMembers"]:
+            if _check_actors(sample.world, command["params"],
+                             allow_locate=command.get("locateNew") is True) == command["boundMembers"]:
                 return True
         except (TypeError, KeyError, ValueError):
             pass

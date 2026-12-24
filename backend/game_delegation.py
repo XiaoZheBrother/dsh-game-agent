@@ -17,6 +17,7 @@ from time import time
 import game_conditions
 import game_cooperation
 import game_dispatch
+import game_formation
 import game_mandate
 import game_task_rules
 
@@ -89,6 +90,10 @@ class Inquiry:
     before: object = None
     consult: str | None = None
     opportunities: dict | None = None
+    scope: dict | None = None
+    sighted: int | None = None
+    displaced: set = field(default_factory=set)
+    requested: str | None = None
 
 
 class Delegation:
@@ -122,6 +127,7 @@ class Delegation:
         self.stopping = False
         self.checked = None
         self.interrupted_at = {}
+        self.registry = game_formation.Registry() if hasattr(adapter, "public_roster") else None
         self.worker = threading.Thread(target=self._run, name="local-choice", daemon=True)
 
     def bind(self, board):
@@ -133,6 +139,8 @@ class Delegation:
             self.cooperation.session = rt.latest.session
             self.cooperation.owner = board.roles.primary
             self.previous = rt.latest
+            if self.registry:
+                self._arrivals(rt.latest)
             rt.delegation = board.delegation = self
 
     def start(self):
@@ -167,7 +175,8 @@ class Delegation:
         self.cooperation.record(row)
         self.history.append(
             {k: row[k] for k in ("id", "grantStep", "via", "status", "frame", "key", "choice",
-                                  "reason", "suggestion", "sourceFrame", "question") if k in row}
+                                  "reason", "suggestion", "sourceFrame", "question", "removed", "members",
+                                  "cohesion", "positions") if k in row}
         )
         if notice and not self.rt.end.is_set():
             self.rt.emit("local-return", to=p.owner, grant=p.name, tick=self.rt.latest.tick, status=status)
@@ -195,7 +204,68 @@ class Delegation:
         result = deepcopy(p.spec)
         if p.via == "qwen-mission" and hasattr(self.adapter, "remaining_scope"):
             result["scope"] = self.adapter.remaining_scope(result["scope"], p.bindings, p.dropped)
+            if self._intake(p):
+                result["scope"]["intake"] = self.adapter.intake_view(p.bindings[0], self.rt.latest)
         return result
+
+    def _intake(self, p):
+        if p.via == "qwen-mission" and hasattr(self.adapter, "intake"):
+            return self.adapter.intake(p.bindings[0])
+
+    def _arrivals(self, sample, events=(), *, writer=False):
+        """Take one snapshot for all mandates. Never enroll from a writer-only check."""
+        ids, describe = self.adapter.public_roster(sample)
+        fresh = self.registry.record(sample.tick, ids, describe, writer=writer)
+        if writer:
+            prior = {}
+            for p in self.active.values():
+                if intake := self._intake(p):
+                    pending = self.adapter.member_handles(p.bindings[0])
+                    lost = intake.conflicts(pending, p.admitted, sample.tick, ids, describe,
+                                            self.adapter.formation_distance)
+                    prior.update({"entity:" + uid: "earlier-evidence" for uid in lost})
+            self._retire_intakes(prior)
+            return
+        if not fresh or not self.active:
+            return
+        selectors, blocked = {}, set()
+        for p in self.active.values():
+            if intake := self._intake(p):
+                if (self.rt.clock() < p.deadline and p.available
+                        and not game_task_rules.ended(p.spec, self.rt.driver, sample, events)
+                        and self._condition(p, sample)):
+                    selectors[p.name] = intake, p.admitted
+            else:
+                for index, binding in enumerate(p.bindings):
+                    if index not in p.dropped:
+                        blocked.update(self.adapter.member_handles(binding))
+        if not selectors:
+            return
+        blocked.update(uid for uid in fresh if "entity:" + uid in self.changes)
+        offers, conflicts = self.registry.match(fresh, describe, self.adapter.formation_distance,
+                                                selectors, blocked, self.interrupted_at)
+        for name, members in conflicts.items():
+            self._log(self.active[name], "intake-conflict", members=members, notice=True)
+        for name, batch in offers.items():
+            p = self.active[name]
+            self.adapter.admit(p.bindings[0], batch)
+            self._log(p, "intake-bound", notice=True, members=list(batch),
+                      positions={k: entry.point for k, entry in batch.items()},
+                      firstSeen={k: entry.tick for k, entry in batch.items()})
+
+    def _release_arrival(self, p, q, reason):
+        """A new member has only one assignment. No retry, implicit chase or renewal."""
+        if not q or self.active.get(p.name) is not p or not self._intake(p):
+            return
+        releases = dict.fromkeys(q.changes, reason)
+        reduced, removed, _ = self.adapter.yield_scope(p.bindings[0], releases)
+        if removed:
+            p.monitor.detach(removed)
+            self._log(p, "intake-released", reason=reason, members=removed, notice=True)
+            if reduced is None:
+                self._drop(p, "intake-complete")
+            else:
+                p.bindings[0] = reduced
 
     def view(self):
         with self.rt.cv:
@@ -284,7 +354,7 @@ class Delegation:
             if not isinstance(options, list) or not 1 <= len(options) <= len(LETTERS):
                 raise ValueError("expected 1..16 specific local options")
             bindings = [self.adapter.bind(opt, rule, origin, self.rt.latest) for opt in options]
-        handles = getattr(self.adapter, "member_handles", None)
+        handles = getattr(self.adapter, "tracked_handles", None) or getattr(self.adapter, "member_handles", None)
         if handles and any(origin.tick <= self.interrupted_at.get(uid, -1)
                            for binding in bindings for uid in handles(binding)):
             raise ValueError("member control interrupted since this observation")
@@ -341,18 +411,43 @@ class Delegation:
                 new.append(p)
             if len(set(p.name for p in new)) != len(new):
                 raise ValueError("ambiguous duplicate grant")
+            if self.registry:
+                # Stop the writer before a replacement can journal or close
+                # another grant. A read-only escort reference claims nothing.
+                claims = {"entity:" + uid: p.name for p in new if not self._intake(p)
+                          for b in p.bindings for uid in self.adapter.member_handles(b)}
+                self._retire_intakes(claims)
             self._withdraw([p.name for p in new], "replaced", byStep=step)
             for p in new:
+                if self._intake(p):
+                    # A writer can have seen members ahead of the last public frame.
+                    # Earlier evidence cannot be turned into a new-arrival privilege.
+                    p.admitted = max(p.admitted, self.registry.watermark)
                 self._log(p, "armed", scope=p.spec, session=origin.session, observed=origin.tick,
                           after=p.cursor, lessonSource=p.lesson_source)
                 self.active[p.name] = p
+                if p.via == "qwen-mission" and (detail := getattr(self.adapter, "initial_losses", None)):
+                    if removed := detail(p.bindings[0]):
+                        self._log(p, "scope-reduced", option=1, removed=removed, notice=True)
                 # A new grant may have been composed before a preset actually fired.
                 if p.monitor:
                     self._handoff(p, {k: j for k, (at, j) in self.direct_receipts.items() if at > cursor})
             self.rt.cv.notify_all()
 
+    def _retire_intakes(self, claims):
+        if not claims:
+            return
+        incoming = [p for p in self.active.values() if self._intake(p)]
+        keys = {p.key for p in incoming if p.key and
+                not self.rt.by_id[p.key].plan.replaces.isdisjoint(claims)}
+        if keys:
+            self.rt.cancel(keys, "explicit-takeover")
+        for p in incoming:
+            if self.active.get(p.name) is p:
+                self._handoff(p, claims)
+
     def _handoff(self, p, receipts):
-        """Yield only rights superseded by a successful preset, never queue a new order."""
+        """Yield to a successful preset or an explicit takeover of a fresh member."""
         if not receipts or not p.monitor:
             return
         if p.monitor.after_direct == "continue":
@@ -425,6 +520,7 @@ class Delegation:
             if p.key and not self.rt.by_id[p.key].plan.replaces.isdisjoint(job.plan.replaces)
         }:
             self.rt.cancel(keys, "direct-order")
+        self._retire_intakes(dict.fromkeys(job.plan.replaces, job.key))
 
     def _condition(self, p, sample):
         rule = p.spec["when"]
@@ -441,6 +537,14 @@ class Delegation:
                 if removed:
                     p.bindings[n] = reduced
                     self._log(p, "scope-reduced", option=n+1, removed=removed, notice=True)
+                if (update := getattr(self.adapter, "update_escort", None)) and (
+                        changed := update(reduced, sample)):
+                    if "apartActions" in p.spec["scope"]["escort"]:
+                        if p.inquiry:
+                            p.inquiry.invalid.update(p.inquiry.commands)
+                        p.monitor.dirty = bool(p.monitor.current)
+                        p.monitor.handled = frozenset()
+                    self._log(p, "escort-changed", cohesion=changed, notice=True)
         lost = [n for n, b in enumerate(p.bindings)
                 if n not in p.dropped and not self.adapter.owned(b, sample)]
         p.dropped.update(lost)
@@ -451,6 +555,10 @@ class Delegation:
             for letter in q.commands:
                 if not level or not self._eligible(q, letter, sample):
                     q.invalid.add(letter)
+                    if (level and p.monitor and (changed := getattr(self.adapter, "point_changed", None))):
+                        n, command, _ = q.commands[letter]
+                        if changed(p.bindings[n], command):
+                            q.displaced.add(letter)
         if p.key:
             job = self.rt.by_id[p.key]
             if reason := job.clearance():
@@ -466,6 +574,16 @@ class Delegation:
         if observer := getattr(self.adapter, "interrupted_handles", None):
             for uid in observer(previous, current):
                 self.interrupted_at[uid] = max(self.interrupted_at.get(uid, -1), current.tick)
+
+    def _refresh_displaced(self, q):
+        """An obsolete *unsent* destination can open a fresh choice, not another write."""
+        if (q and q.displaced and not q.consult and q.permit.monitor
+                and self.active.get(q.permit.name) is q.permit
+                and (q.requested in q.displaced or
+                     (q.requested is None and len(q.invalid) == len(q.commands)))):
+            q.permit.monitor.dirty = bool(q.permit.monitor.current)
+            return True
+        return False
 
     def _opportunities(self, p, sample):
         result = {}
@@ -485,6 +603,8 @@ class Delegation:
         if self.checked is None or self.checked.tick <= current.tick:
             self.checked = current
         self._remember_breaks(previous, current)
+        if self.registry:
+            self._arrivals(current, writer=True)
         for p in list(self.active.values()):
             if p.admitted > current.tick:
                 continue
@@ -511,6 +631,15 @@ class Delegation:
         p = self.active.get(source["id"])
         if not p or p.key != job.key:
             return "no-longer-authorized"
+        if p.inquiry and p.via == "qwen-mission":
+            original = p.inquiry.commands[source["choice"]][1]
+            if any(job.request.get(k) != original.get(k) for k in ("method", "params", "boundMembers", "locateNew")):
+                return "changed local command"
+            if (original.get("locateNew") and p.inquiry.sighted is None
+                    and self.adapter.valid(dict(original, locateNew=False), current)):
+                # The camera privilege is spent. A stale, still-hidden sampler
+                # frame cannot overrule the newer native view. Later loss can.
+                p.inquiry.sighted = current.tick
         try:
             events = self.rt.driver.preflight_events(previous, current) if "event" in p.spec.get("until", {}) else ()
             if not game_task_rules.ended(p.spec, self.rt.driver, current, events):
@@ -534,6 +663,8 @@ class Delegation:
             if before and before.tick < self.checked.tick and hasattr(self.rt.driver, "preflight_events"):
                 terminal_events = [*events, *self.rt.driver.preflight_events(self.checked, sample)]
             self.checked = None
+        if self.registry:
+            self._arrivals(sample, terminal_events)
         for p in list(self.active.values()):
             try:
                 if self.rt.clock() >= p.deadline:
@@ -585,6 +716,8 @@ class Delegation:
     def _eligible(self, q, letter, sample):
         n, command, _ = q.commands[letter]
         p = q.permit
+        if q.sighted is not None and sample.tick >= q.sighted:
+            command = dict(command, locateNew=False)
         return (letter not in q.invalid and n not in p.dropped and self.adapter.valid(command, sample)
                 and (p.via != "qwen-mission" or (
                     self._condition(p, sample)
@@ -656,6 +789,8 @@ class Delegation:
             self._log(p, "unavailable", event=event, notice=True)
             return
         self.serial += 1
+        if intake := self._intake(p):
+            (intake.reserved,) = {uid for group in p.monitor.current.values() for uid in group}
         p.busy = True
         q = Inquiry(
             p,
@@ -667,6 +802,7 @@ class Delegation:
             min(p.deadline, sample.clock + self.ttl),
             self.serial,
             before=before,
+            scope=self._display_spec(p)["scope"] if p.via == "qwen-mission" else None,
         )
         p.inquiry = q
         if "maxChoices" in p.spec.get("autonomy", {}) and p.monitor:
@@ -779,6 +915,7 @@ class Delegation:
 
     def _settle(self, q, selected, packet, ms):
         p, rt = q.permit, self.rt
+        q.requested = str(selected)
         extra = dict(question=q.serial, choice=selected, packet=packet, elapsedMs=ms,
                      session=q.sample.session, sourceFrame=q.sample.tick)
         if hasattr(selected, "audit"):
@@ -881,7 +1018,12 @@ class Delegation:
             # Reserve one use at enqueue. Only a definitely unsent command stopped
             # by this grant's own limits can return its reservation to the same grant.
             q = p.inquiry
-            if (q and q.consult and job.receipt.get("status") == "not-sent"
+            if (job.receipt.get("status") == "not-sent"
+                    and job.withdrawn not in ("pending-preset", "direct-order", "explicit-takeover")
+                    and self._refresh_displaced(q)):
+                p.used -= 1
+                self._log(p, "point-changed", key=job.key, question=q.serial)
+            elif (q and q.consult and job.receipt.get("status") == "not-sent"
                     and job.receipt.get("reason") == q.consult and not self._stale(q)
                     and self._eligible(q, source["choice"], self.rt.latest)
                     and q.permit is p and q.serial == source["question"]
@@ -897,6 +1039,7 @@ class Delegation:
             p.key = None
             p.busy = False
             p.inquiry = None
+            self._release_arrival(p, q, job.receipt.get("status", "unknown"))
             if not p.available:
                 self._drop(p, "exhausted")
         row = dict(source, at=time(), frame=self.rt.latest.tick, key=job.key,
@@ -933,7 +1076,7 @@ class Delegation:
                               by=[j.key for j in fixed if j.plan.replaces.intersection(q.changes)])
                     return
                 previous = self._last_orders(q) if p.via == "qwen-mission" else []
-                scope = self._display_spec(p)["scope"] if p.via == "qwen-mission" else None
+                scope = q.scope
             packet = dict(
                 intent=p.spec.get("intent", ""),
                 event={k: q.event[k] for k in ("kind", "ids", "tick", "trigger") if k in q.event},
@@ -979,6 +1122,8 @@ class Delegation:
                 if not p.key and p.inquiry is q:
                     p.busy = False
                     p.inquiry = None
+                    self._refresh_displaced(q)
+                    self._release_arrival(p, q, "no-order")
 
     def _run(self):
         while True:

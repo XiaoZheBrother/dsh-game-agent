@@ -44,6 +44,7 @@ CORE = (
     "game_experience",
     "viewer_learning",
     "game_delegation",
+    "game_formation",
     "ra2_delegation",
     "ra2_mission",
     "ra2_attention",
