@@ -3,8 +3,9 @@ import json
 
 import pytest
 from test_game_delegation import lab as lab  # noqa: PLC0414
+from test_game_delegation import news, permit
 from test_game_mandate import battle, cast, grant, hostile
-from test_game_mission import outcome
+from test_game_mission import mission, outcome
 
 
 def standing(*members, **fields):
@@ -52,6 +53,93 @@ def test_no_implicit_standing_grants(lab, bad):
     with pytest.raises(ValueError):
         lab.submit(tasks=[{**standing(), **bad}])
     assert not lab.local.active
+
+
+def limited_task(mode, **kwargs):
+    raw = mission() if mode == "scope" else permit(intent="原始意图")
+    if mode == "do":
+        raw["do"] = raw.pop("options")[0]
+    del raw["durationMs"]
+    return dict(raw, lifetime="session", **kwargs)
+
+
+@pytest.mark.parametrize("mode", ["do", "options", "scope"])
+def test_bounded_session_responses_survive_idle_time_and_do_not_poll_or_reset(lab, mode):
+    lab.submit(tasks=[limited_task(mode, uses=2)])
+    for n, hp in enumerate((90, 88, 88, 84, 83), start=2):
+        lab.clock[0] += 180
+        lab.rt.publish(news(n, hp=hp, clock=lab.clock[0]))
+        if lab.local.pending:
+            assert mode != "do"
+            cast(lab)
+        else:
+            lab.rt.execute_one()
+        assert len(lab.writes) == {2: 0, 3: 1, 4: 1, 5: 2, 6: 2}[n]
+        if n == 4:
+            active = lab.local.view()["active"][0]
+            assert active["leftMs"] is None and active["leftUses"] == 1
+            json.dumps(active, allow_nan=False)
+    assert not lab.local.active and len(outcome(lab, "exhausted")) == 1
+
+
+@pytest.mark.parametrize("mode", ["do", "options", "scope"])
+def test_session_response_requires_finite_uses_and_cannot_change_plain_delegate(lab, mode):
+    raw = limited_task(mode)
+    for patch in ({"uses": None}, {"uses": True}, {"durationMs": 9}, {"lifetime": "hour"}):
+        with pytest.raises(ValueError):
+            lab.submit(tasks=[{**raw, **patch}])
+    del raw["uses"]
+    with pytest.raises(ValueError):
+        lab.submit(tasks=[raw])
+    with pytest.raises(ValueError):
+        lab.submit(delegate=[limited_task("options")])
+    assert not lab.local.active
+
+
+@pytest.mark.parametrize("reason", ["revoke", "until", "lost-control", "end"])
+@pytest.mark.parametrize("mode", ["scope", "options"])
+def test_cancel_bounded_session_response_during_local_choice(lab, reason, mode):
+    raw = limited_task(mode, uses=3, until={"event": "contact"})
+    lab.submit(tasks=[raw])
+    lab.rt.publish(news(2, hp=84))
+    assert lab.local.pending
+    if reason == "revoke":
+        lab.submit(revoke=[raw["id"]])
+    elif reason == "until":
+        lab.rt.publish(news(3, hp=80, extra=[hostile()]))
+    elif reason == "lost-control":
+        lab.rt.publish(news(3, hp=80, owner=2))
+        lab.rt.publish(news(4, hp=70))
+    else:
+        lab.local.close()
+    cast(lab)
+    assert not lab.writes and not lab.local.active
+
+
+@pytest.mark.parametrize("mode", ["scope", "options"])
+def test_bounded_response_returns_one_decision_only(lab, mode):
+    lab.submit(tasks=[limited_task(mode, uses=1)])
+    lab.rt.publish(news(2, hp=88))
+    cast(lab, "Y")
+    assert not lab.writes and lab.local.view()["active"][0]["leftUses"] == 1
+    lab.rt.publish(news(3, hp=81))
+    cast(lab)
+    assert len(lab.writes) == 1 and not lab.local.active
+
+
+def test_fresh_order_cancels_queued_session_action_until_a_new_event(lab):
+    lab.submit(tasks=[limited_task("do", uses=2)])
+    lab.rt.publish(news(2, hp=88))
+    assert lab.rt.pending
+    lab.submit(steps=[dict(method="order-group", params=permit()["options"][1])])
+    while lab.rt.execute_one():
+        pass
+    lab.rt.publish(news(3, hp=88))
+    assert not lab.rt.execute_one()
+    assert [p["action"] for _, _, p in lab.writes] == ["move"]
+    lab.rt.publish(news(4, hp=82))
+    assert lab.rt.execute_one()
+    assert [p["action"] for _, _, p in lab.writes] == ["move", "guard"]
 
 
 def test_refresh_only_on_explicit_events_of_this_team(lab):

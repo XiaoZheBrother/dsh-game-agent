@@ -11,8 +11,7 @@ GUIDE = (
     "本地交还时该托管结束。你可用 until 指定提前交接条件，随时 revoke 或给出新直令。"
     "你预设的 do 拿到提交回执后，涉及成员默认退出原持续托管（不可拆组则整组交还）。"
     '见到回执后可重新授权。希望原托管继续时，在其 when 内加 afterDirect:"continue"。'
-    '\n编队托管可选两种期限。普通任务给 durationMs 和 uses。只有上述 opportunity+scope 可改填'
-    ' lifetime:"session"（与 scope 同层，省去 durationMs，uses 可选限次），跨命令持续到你收回、'
+    '\n只有上述 opportunity+scope 在 lifetime:"session" 时还可省略 uses，跨命令持续到你收回、'
     'until 命中、本地交还、失去成员或本局会话结束。无需定期续签，不能跨局或重连。'
     '不同编队用不同 id，同名重授才会更换名单，不自动拉入新成员。'
     '可在 when 加 reconsiderOn 事件名数组，当前可行动成员发生指定事件时可重新判断。'

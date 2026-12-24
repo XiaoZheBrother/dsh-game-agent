@@ -227,12 +227,15 @@ class Delegation:
                 view["checks"] = list(self.checks.recent)
             return view
 
-    def _compile(self, role, spec, origin, step, *, mission=False):
+    def _compile(self, role, spec, origin, step, *, task=False):
         fields = {"id", "when", "uses", "durationMs", "options", "intent", "interruptRoute"}
+        if task:
+            fields.add("lifetime")
+        mission = task and isinstance(spec, dict) and "scope" in spec
         if mission:
             if not self.has_scope:
                 raise ValueError("adapter does not support task scopes")
-            fields = fields - {"options"} | {"scope", "lifetime"}
+            fields = fields - {"options"} | {"scope"}
         if not isinstance(spec, dict) or spec.keys() - fields:
             raise ValueError("unknown delegation fields")
         if type(spec.get("interruptRoute", False)) is not bool:
@@ -241,7 +244,7 @@ class Delegation:
             raise ValueError("missing/invalid delegation id")
         standing = "lifetime" in spec
         if standing and (spec["lifetime"] != "session" or "durationMs" in spec):
-            raise ValueError("choose durationMs and uses or lifetime=session with optional uses")
+            raise ValueError("choose durationMs plus uses or lifetime=session plus uses (optional for opportunity scope)")
         for name in ("durationMs", "uses"):
             if standing and name not in spec:
                 continue
@@ -253,8 +256,10 @@ class Delegation:
         if not isinstance(rule, dict) or not rule:
             raise ValueError("delegate.when requires a public event or test")
         monitor = game_mandate.Monitor.from_rule(rule, mission, self.adapter)
-        if standing and not monitor:
-            raise ValueError("session custody requires an explicit opportunity scope")
+        # Repeated event/condition work always needs a finite submission budget.
+        # Only the opportunity monitor tracks which choices have already been handled.
+        if standing and not monitor and "uses" not in spec:
+            raise ValueError("session task requires uses unless it monitors an opportunity scope")
         if not monitor and rule.keys() & {"exceptionsOnly", "afterDirect", "reconsiderOn"}:
             raise ValueError("exceptionsOnly, afterDirect and reconsiderOn apply only to opportunity in tasks[].when")
         if not monitor and rule.keys() - {"event", "subject", "subjects", "test"}:
@@ -317,7 +322,7 @@ class Delegation:
                     compiled = game_task_rules.task(raw, self.rt.driver, self.adapter.events)
                     if "until" in raw and not callable(getattr(self.rt.driver, "preflight_events", None)):
                         raise ValueError("adapter cannot recheck task completion before sending")
-                    p = self._compile(role, compiled, origin, step, mission="scope" in raw)
+                    p = self._compile(role, compiled, origin, step, task=True)
                     if game_task_rules.ended(raw, self.rt.driver, self.rt.latest, self.rt.events[cursor:]):
                         raise ValueError("task end already observed")
                     p.spec = deepcopy(raw)

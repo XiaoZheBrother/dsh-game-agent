@@ -31,9 +31,12 @@ def menu(scope_help=None):
     return (
         "\n任务可选 tasks:[{id,intent,when,durationMs,uses," + modes
         + ",until?,interruptRoute?,expect?,checkMs?,trialOf?}]。"
-        "每项都需独立的 intent，包括 do。可与 steps 同交。针对当前任务自己决定是否提前安排应变、谁负责、何时调整。"
+        '每项都需独立的 intent，包括 do。限次预案可用 lifetime:"session" 替换 durationMs，保留 uses。'
+        "无需定时续写，次数用完、收回或本局结束后失效，重连不继承。可与 steps 同交。"
+        "针对当前任务自己决定是否提前安排应变、谁负责、何时调整。"
         "do 为你确定的单个动作参数，命中直接执行；options 数组只授权 Qwen 在这些动作中判断，亦可不动或交还。"
-        "命令变更后任务仍在，按新事件或条件上升沿触发。until 为提前结束条件。同名替换成功才覆盖原授权。"
+        "普通任务交还仅针对当次判断，按新事件或条件上升沿再触发。新直令优先，原任务仍在。"
+        "until 为提前结束条件。同名替换成功才覆盖原授权。"
         "希望替换失败也终止原授权，可同时用 revoke 收回。"
         + ("\nscope 按任务委托。你给出 intent、when、期限和权限范围，"
            "Qwen 到时独立判断具体动作与参数，也可维持原令或交还。无需预填动作坐标。"
