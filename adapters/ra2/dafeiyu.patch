@@ -362,7 +362,7 @@ index eea48a9..f9ca0b6 100644
    if (speed === undefined) return source;
    const path = gameResolutionIni(source.game.id);
 diff --git a/src/games/shared/nativeControl.ts b/src/games/shared/nativeControl.ts
-index 4b19fda..cfd703f 100644
+index 4b19fda..d97ff62 100644
 --- a/src/games/shared/nativeControl.ts
 +++ b/src/games/shared/nativeControl.ts
 @@ -1,3 +1,4 @@
@@ -434,16 +434,19 @@ index 4b19fda..cfd703f 100644
            ...(owner === house ? { health, mission: u32(object + profile.mission) | 0 } : {}),
            position: { x, y, z },
            screen,
-@@ -303,6 +330,8 @@ export function createNativeControl(
+@@ -303,6 +330,11 @@ export function createNativeControl(
        viewport: view.viewport,
        production,
        entities,
 +      owned,
-+      exploration: scoutFrontiers(owned.filter(e => e.kind !== 'building').map(e => e.cell), view.shroudState),
++      exploration: scoutFrontiers(
++        owned.filter(e => e.kind !== 'building').map(e => ({ ...e.cell, onScreen: visiblePointers.has(e.id) })),
++        view.shroudState,
++      ),
        sidebarTab: u32(profile.sidebar.instance + profile.sidebar.activeTab),
        ...(profile.supportPowers
          ? (() => {
-@@ -377,6 +406,7 @@ export function createNativeControl(
+@@ -377,6 +409,7 @@ export function createNativeControl(
      'camera',
      'move',
      'attack',
@@ -451,7 +454,7 @@ index 4b19fda..cfd703f 100644
      'attack-move',
      'stop',
      'guard',
-@@ -575,13 +605,14 @@ export function createNativeControl(
+@@ -575,13 +608,14 @@ export function createNativeControl(
            }
          }
          target(4, entity);
@@ -468,7 +471,7 @@ index 4b19fda..cfd703f 100644
            target(12, enemy);
            destination(enemy.cell, enemy.position.z);
          }
-@@ -591,7 +622,7 @@ export function createNativeControl(
+@@ -591,7 +625,7 @@ export function createNativeControl(
              throw new Error('Destination is outside the map');
            destination(cell);
          }
@@ -791,27 +794,58 @@ index 0000000..c35f8dc
 +The receiver must offer both video and audio transceivers and allow audio playback. Source game volume affects the transmitted mix. Do not additionally capture the same game's system/application audio in the streaming application, as that duplicates the sound. Browser autoplay restrictions may require a user gesture. Changes require refreshing both source and receiver; transport tests do not prove that the live audience heard the audio.
 diff --git a/src/games/shared/scoutFrontiers.ts b/src/games/shared/scoutFrontiers.ts
 new file mode 100644
-index 0000000..69f1f19
+index 0000000..1050391
 --- /dev/null
 +++ b/src/games/shared/scoutFrontiers.ts
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,82 @@
 +type Cell = { x: number; y: number };
++type Anchor = Cell & { onScreen?: boolean };
++
++const distance2 = (a: Cell, b: Cell) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2;
++
++/** Retain local context and geographic spread without increasing the eight-region read budget. */
++export function frontierRegions(anchors: Anchor[]) {
++  const byRegion = new Map<string, Anchor>();
++  for (const unit of anchors) {
++    const key = `${Math.floor(unit.x / 12)},${Math.floor(unit.y / 12)}`;
++    const last = byRegion.get(key);
++    if (!last || (unit.onScreen && !last.onScreen) ||
++        (!!unit.onScreen === !!last.onScreen && (unit.x < last.x || (unit.x === last.x && unit.y < last.y)))) {
++      byRegion.set(key, unit);
++    }
++  }
++  const pool = [...byRegion.values()].sort((a, b) => a.x - b.x || a.y - b.y);
++  const selected: Anchor[] = [];
++  const gap = new Map<Anchor, number>();
++  while (pool.length && selected.length < 8) {
++    const focus = selected.length % 2 === 0 && pool.some(p => p.onScreen);
++    let index = 0;
++    let score = -1;
++    for (const [i, candidate] of pool.entries()) {
++      if (focus && !candidate.onScreen) continue;
++      const d = gap.get(candidate) ?? Infinity;
++      if (d > score) {
++        score = d;
++        index = i;
++      }
++    }
++    const pick = pool.splice(index, 1)[0]!;
++    selected.push(pick);
++    for (const p of pool) gap.set(p, Math.min(gap.get(p) ?? Infinity, distance2(p, pick)));
++  }
++  return selected;
++}
 +
 +/** Bounded local samples of native shroud, never hidden object positions or path guarantees. */
-+export function scoutFrontiers(anchors: Cell[], state: (cell: Cell) => 'invalid' | 'revealed' | 'shrouded') {
++export function scoutFrontiers(anchors: Anchor[], state: (cell: Cell) => 'invalid' | 'revealed' | 'shrouded') {
 +  const cache = new Map<string, ReturnType<typeof state>>();
 +  const read = (cell: Cell) => {
 +    const key = `${cell.x},${cell.y}`;
 +    if (!cache.has(key)) cache.set(key, state(cell));
 +    return cache.get(key)!;
 +  };
-+  const result = new Map<string, Cell>();
-+  const regions = new Set<string>();
-+  for (const anchor of anchors) {
-+    const region = `${Math.floor(anchor.x / 12)},${Math.floor(anchor.y / 12)}`;
-+    if (regions.has(region)) continue;
-+    if (regions.size >= 8) break;
-+    regions.add(region);
++  const buckets = frontierRegions(anchors).map(anchor => {
++    const result = new Map<string, Cell>();
 +    for (let dx = -24; dx <= 24; dx += 4) for (let dy = -24; dy <= 24; dy += 4) {
 +      const cell = { x: anchor.x + dx, y: anchor.y + dy };
 +      if (read(cell) !== 'revealed') continue;
@@ -820,8 +854,24 @@ index 0000000..69f1f19
 +        if (read(next) === 'shrouded') result.set(`${next.x},${next.y}`, next);
 +      }
 +    }
++    return [...result].sort((a, b) => distance2(a[1], anchor) - distance2(b[1], anchor)).values();
++  });
++  // A dense coastline must not exhaust the result limit before a later group is sampled.
++  const result = new Map<string, Cell>();
++  let before = -1;
++  while (result.size < 64 && result.size > before) {
++    before = result.size;
++    for (const cells of buckets) {
++      for (let next = cells.next(); !next.done; next = cells.next()) {
++        const [key, cell] = next.value;
++        if (result.has(key)) continue;
++        result.set(key, cell);
++        break;
++      }
++      if (result.size >= 64) break;
++    }
 +  }
-+  return { source: 'native-local-shroud' as const, frontiers: [...result.values()].slice(0, 64) };
++  return { source: 'native-local-shroud' as const, frontiers: [...result.values()] };
 +}
 +
 +export function validateOilCapture(unit: { type: string; kind: string }, target: { type: string; kind: string; relation?: string }) {
@@ -1138,10 +1188,10 @@ index 0000000..9a16039
 +});
 diff --git a/tests/basic/scoutFrontiers.test.ts b/tests/basic/scoutFrontiers.test.ts
 new file mode 100644
-index 0000000..da60d55
+index 0000000..b98ddac
 --- /dev/null
 +++ b/tests/basic/scoutFrontiers.test.ts
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,55 @@
 +import { expect, it } from 'vitest';
 +import { scoutFrontiers, validateOilCapture } from '../../src/games/shared/scoutFrontiers';
 +
@@ -1156,6 +1206,37 @@ index 0000000..da60d55
 +  expect(result.frontiers.every(c => c.x === 16 && c.y >= 0 && c.y <= 32)).toBe(true);
 +  expect(reads).toBeLessThan(250);
 +  expect(scoutFrontiers([{ x: 12, y: 12 }], () => 'shrouded').frontiers).toEqual([]);
++});
++
++it('shares a fixed budget with visible units late in a dispersed roster', () => {
++  const roster = Array.from({ length: 16 }, (_, i) => ({ x: i * 100, y: 100, onScreen: i === 13 }));
++  const observed = new Set<number>();
++  let reads = 0;
++  const result = scoutFrontiers(roster, ({ x }) => {
++    reads++;
++    observed.add(Math.round(x / 100));
++    return x % 8 === 0 ? 'revealed' : 'shrouded';
++  });
++  expect(observed.size).toBe(8);
++  expect(reads).toBeLessThanOrEqual(8 * 221);
++  const groups = result.frontiers.map(p => Math.round(p.x / 100));
++  expect(groups).toContain(13);
++  expect(new Set(groups)).toEqual(observed);
++  expect(result.frontiers.length).toBe(64);
++  expect(new Set(result.frontiers.map(p => JSON.stringify(p))).size).toBe(64);
++  expect(result.frontiers.every(p => Object.keys(p).sort().join() === 'x,y')).toBe(true);
++  expect(scoutFrontiers(roster.slice().reverse(), p => p.x % 8 === 0 ? 'revealed' : 'shrouded')).toEqual(result);
++});
++
++it('uses the on-screen representative of a shared sector and keeps invalid terrain unknown', () => {
++  const group = [{ x: 12, y: 12, onScreen: false }, { x: 13, y: 13, onScreen: true }];
++  const result = scoutFrontiers(group, ({ x, y }) => {
++    if (y !== 13) return 'invalid';
++    if (x === 13) return 'revealed';
++    return x === 17 ? 'shrouded' : 'invalid';
++  });
++  expect(result.frontiers).toEqual([{ x: 17, y: 13 }]);
++  expect(scoutFrontiers([], () => { throw Error('no units'); }).frontiers).toEqual([]);
 +});
 +
 +it('requires an engineer and a neutral oil derrick for capture', () => {
