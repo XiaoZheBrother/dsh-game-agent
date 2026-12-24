@@ -10,14 +10,31 @@ class AmbiguousScope(ValueError):
     """This one event exceeds the supported simultaneous decision size."""
 
 
+def destinations(scope, decode, maximum):
+    """Optional actor-specified allowed set. Never parse prose or invent a fallback."""
+    if "destinations" not in scope:
+        return None
+    values = scope["destinations"]
+    if not isinstance(values, list) or not 1 <= len(values) <= maximum:
+        raise ValueError("expected an explicit list of permitted destinations within the ballot limit")
+    points = []
+    for value in values:
+        point = decode(deepcopy(value))
+        if point is None or point in points:
+            raise ValueError("expected distinct valid destinations")
+        points.append(point)
+    return points
+
+
 def menu(scope_help=None):
     modes = "scope 或 do 或 options" if scope_help else "do 或 options"
     return (
         "\n任务可选 tasks:[{id,intent,when,durationMs,uses," + modes
         + ",until?,interruptRoute?,expect?,checkMs?,trialOf?}]。"
-        "可与 steps 同交。针对当前任务自己决定是否提前安排应变、谁负责、何时调整。"
+        "每项都需独立的 intent，包括 do。可与 steps 同交。针对当前任务自己决定是否提前安排应变、谁负责、何时调整。"
         "do 为你确定的单个动作参数，命中直接执行；options 数组只授权 Qwen 在这些动作中判断，亦可不动或交还。"
-        "命令变更后任务仍在，按新事件或条件上升沿触发。until 为提前结束条件。同名替换，revoke 收回。"
+        "命令变更后任务仍在，按新事件或条件上升沿触发。until 为提前结束条件。同名替换成功才覆盖原授权。"
+        "希望替换失败也终止原授权，可同时用 revoke 收回。"
         + ("\nscope 按任务委托。你给出 intent、when、期限和权限范围，"
            "Qwen 到时独立判断具体动作与参数，也可维持原令或交还。无需预填动作坐标。"
            + scope_help if scope_help else "")

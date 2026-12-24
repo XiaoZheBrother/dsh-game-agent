@@ -289,6 +289,16 @@ def tagged_log(log, role, cooperation=None):
     return write
 
 
+def interruption_content(idea):
+    """Only bare damage readings can vary without changing the justification."""
+    proposal = {k: v for k, v in idea.items() if k not in ("id", "sourceFrame", "ageMs")}
+    reason = proposal.get("because")
+    if (proposal.get("signal") == "damage" and isinstance(reason, str)
+            and re.fullmatch(r"(?:生命\s+|HP\s+)?\d+\s*→\s*\d+", reason)):
+        proposal["because"] = ("health-delta",)
+    return proposal
+
+
 class MemberLoop(Loop):
     def __init__(self, board, role, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -297,6 +307,7 @@ class MemberLoop(Loop):
         self.watch = None
         self.withdrawal_step = None
         self.shown_advice = set()
+        self.last_proposals = {}
         self.last_team_feedback = None
         self.offered_team_feedback = None
 
@@ -347,6 +358,7 @@ class MemberLoop(Loop):
     def begin_cycle(self, sample):
         self.step = self.board.allocate(self.role.name, sample)
         self.shown_advice.clear()
+        self.last_proposals.clear()
         if self.slot:
             self.log("admission", dict(self.slot, step=self.step, frame=sample.tick))
             self.slot = None
@@ -446,6 +458,15 @@ class MemberLoop(Loop):
                 or idea.get("signal") not in getattr(self.tools, "fast_signals", ())
             ):
                 continue
+            # Unique inference IDs and HP readings can change on every hit.
+            # Merge only the interruption, keeping the latest view attachable
+            # to a real observation and retaining all proposals in the journal.
+            subject = idea.get("subject")
+            if subject is not None and idea.get("action"):
+                proposal = interruption_content(idea)
+                if standalone and self.last_proposals.get(str(subject)) == proposal:
+                    continue
+                self.last_proposals[str(subject)] = proposal
             fresh.append(idea)
             self.shown_advice.add(idea["id"])
             if len(fresh) == 4:

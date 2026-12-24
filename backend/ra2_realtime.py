@@ -252,6 +252,19 @@ def nearby_facilities(previous, current, tick):
             }
 
 
+def own_projectiles(event, owned, player):
+    """A roster delta is expendable only when every row is identifiable own ordnance."""
+    ids = event.get("ids")
+    if not ids or player is None or event.get("kind") not in ("roster-left", "joined"):
+        return False
+    for uid in ids:
+        row = owned.get(str(uid))
+        if (not row or row.get("owner") != player or row.get("kind") != "aircraft"
+                or row.get("type") not in ("DMISL", "V3ROCKET", "CMISL")):
+            return False
+    return True
+
+
 def changes(a, b):
     x, pre = indexes(a)
     y, now = indexes(b)
@@ -586,6 +599,11 @@ class Ra2:
         signals = list(changes(old.world, v))
         if getattr(self, "event_driven", False):
             for event in signals:
+                if event["kind"] in ("joined", "roster-left"):
+                    roster = old.world if event["kind"] == "roster-left" else v
+                    owned = {str(o["id"]): o for o in rows(roster["owned"])}
+                    if own_projectiles(event, owned, roster.get("player")):
+                        event["observationOnly"] = True
                 if event["kind"] in ("damage", "roster-left"):
                     before = indexes(old.world)[0]
                     event["kinds"] = sorted({before[i].get("kind", "") for i in event["ids"]})

@@ -255,6 +255,8 @@ class Delegation:
         monitor = game_mandate.Monitor.from_rule(rule, mission, self.adapter)
         if standing and not monitor:
             raise ValueError("session custody requires an explicit opportunity scope")
+        if not monitor and rule.keys() & {"exceptionsOnly", "afterDirect", "reconsiderOn"}:
+            raise ValueError("exceptionsOnly, afterDirect and reconsiderOn apply only to opportunity in tasks[].when")
         if not monitor and rule.keys() - {"event", "subject", "subjects", "test"}:
             raise ValueError("unknown trigger field")
         game_conditions.validate_rule(
@@ -310,15 +312,22 @@ class Delegation:
             tasks = answer.get("tasks", [])
             if not isinstance(tasks, list):
                 raise ValueError("tasks must be an array")
-            for raw in tasks:
-                compiled = game_task_rules.task(raw, self.rt.driver, self.adapter.events)
-                if "until" in raw and not callable(getattr(self.rt.driver, "preflight_events", None)):
-                    raise ValueError("adapter cannot recheck task completion before sending")
-                p = self._compile(role, compiled, origin, step, mission="scope" in raw)
-                if game_task_rules.ended(raw, self.rt.driver, self.rt.latest, self.rt.events[cursor:]):
-                    raise ValueError("task end already observed")
-                p.spec = deepcopy(raw)
-                p.lesson_source = game_task_rules.freeze(p.spec, self.book)
+            for index, raw in enumerate(tasks):
+                try:
+                    compiled = game_task_rules.task(raw, self.rt.driver, self.adapter.events)
+                    if "until" in raw and not callable(getattr(self.rt.driver, "preflight_events", None)):
+                        raise ValueError("adapter cannot recheck task completion before sending")
+                    p = self._compile(role, compiled, origin, step, mission="scope" in raw)
+                    if game_task_rules.ended(raw, self.rt.driver, self.rt.latest, self.rt.events[cursor:]):
+                        raise ValueError("task end already observed")
+                    p.spec = deepcopy(raw)
+                    p.lesson_source = game_task_rules.freeze(p.spec, self.book)
+                except ValueError as exc:
+                    retained = sorted({s["id"] for s in (*grants, *tasks)
+                                       if isinstance(s, dict) and isinstance(s.get("id"), str)
+                                       and s["id"] in self.active})
+                    note = f". Earlier grants unchanged: {', '.join(retained)}" if retained else ""
+                    raise ValueError(f"tasks[{index}]: {exc}{note}") from exc
                 p.via = "qwen-mission" if "scope" in raw else "direct-task" if "do" in raw else "qwen-task"
                 new.append(p)
             if len(set(p.name for p in new)) != len(new):

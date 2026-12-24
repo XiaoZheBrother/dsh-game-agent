@@ -99,6 +99,11 @@ class SpatialHistory:
             }
 
 
+def passive_roster_event(event):
+    """A hint for default wakeups only. Raw events, conditions and receipts are untouched."""
+    return event.get("observationOnly") is True and event["kind"] in ("joined", "roster-left")
+
+
 def repeated_notice(last, event):
     """Collapse adjacent resamples of the same notification, not a later reminder."""
     if last is None:

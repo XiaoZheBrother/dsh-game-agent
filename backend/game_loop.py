@@ -8,7 +8,7 @@ import game_conditions
 import game_dispatch
 from game_realtime import atomic, compact
 from game_turn import COMMAND_FIELDS, VOICE_FIELDS, InvalidEnvelope, Turn, unique
-from game_world import EventWindow, attribution, repeated_notice
+from game_world import EventWindow, attribution, passive_roster_event, repeated_notice
 
 
 CONTINUATION_TOOLS = """plan 仅记录你的想法，不会自动执行。已决定的后续动作可以和第一步一起放进 steps，不必一段一轮。是否继续、何时停、去哪里都由你选择。
@@ -470,7 +470,7 @@ class Loop:
             )
             urgent = []
             for event in self.rt.events[cursor:stop] if fast else ():
-                if event["kind"] in fast and not (covered and covered(event)):
+                if event["kind"] in fast and not passive_roster_event(event) and not (covered and covered(event)):
                     keys = {(event["kind"], str(uid)) for uid in event.get("ids") or (None,)}
                     if keys - sent:
                         urgent.append(event)

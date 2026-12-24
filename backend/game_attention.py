@@ -5,7 +5,7 @@ from __future__ import annotations
 from time import time
 
 import game_conditions
-from game_world import repeated_notice
+from game_world import passive_roster_event, repeated_notice
 
 PROTOCOL = """本局持续采样，只有局势变化才需要下一轮。无需用短间隔轮询。空对象或 wait:{} 表示等相关变化。wait.stopOn 可订阅事件，wait.until 可写与 when.test 相同的公开事实判断，wait.durationMs 仅在确实需要定时复查时填写。wait.reviewMs 可指定无进展时的复查间隔。等候不会阻塞已授权动作，紧急变化或操作未达预期会打断等候。screen:true 是下一次唤醒时附图，不单独触发新轮。需要立即接着决策可用 wait.durationMs=0。note 供队友下次阅读；有新的紧急交接可同时给 notify:[对方分工名]。只交接信息，不能代别人下令。"""
 CONTROL = """你可以预先给多个有条件的 steps；同组互斥预案给每项同一个 branch 名，执行器空闲时按调度顺序选取一项当前满足条件的动作进入核验，其余作废。不同答复的分组独立。要等上一项回执和后续事实可用 after:"observed" + when。条件变化、过期、被覆盖只给回执，不从自然语言补出任何操作。localAttention 如有，仅供参考，是本机的观察排序与建议，不是事实或指令。"""
@@ -115,6 +115,8 @@ class Watch:
             return bool(job and job.request.get("react"))
         if explicit and kind in explicit:
             return True
+        if passive_roster_event(event):
+            return False
         if self.primary and kind == "contact":
             local = getattr(self.rt, "delegation", None)
             if local and local.covers(role.name, event):
@@ -130,7 +132,7 @@ class Watch:
         found = None
         for event in self.rt.events[self.scanned : stop]:
             kind = event["kind"]
-            if not self.edges.new(event) and kind not in (wait.get("stopOn") or ()):
+            if (not self.edges.new(event) or passive_roster_event(event)) and kind not in (wait.get("stopOn") or ()):
                 continue
             if kind in ("start", "hud", "production-ready", "joined", "arrived", "support-change"):
                 self.last_progress = self.rt.clock()

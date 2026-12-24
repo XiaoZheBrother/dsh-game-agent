@@ -2,15 +2,17 @@
 
 from ra2_attention import entities, distance
 from ra2_travel import cell
-from game_task_rules import AmbiguousScope
+from game_task_rules import AmbiguousScope, destinations
 from game_mandate import EVENT
 
 TRAVEL = frozenset({"move", "attack-move"})
 RANGED = TRAVEL | {"attack"}
 HELP = (
-    "scope:{units,actions,radius?,mode?,targetTypes?,targetKinds?}。units 为明确的己方机动单位ID字符串数组，"
+    "scope:{units,actions,radius?,mode?,targetTypes?,targetKinds?,destinations?}。units 为明确的己方机动单位ID字符串数组，"
     "actions 为允许的动作名数组，均从上述可用范围选。默认全组，mode:affected 只允许命中事件的对应成员单独行动。"
     "有移动或攻击须给正整数 radius，所选目的地或当前可见敌人的格距不得超出任一执行者的该半径。"
+    "可选 destinations:[{x,y},…] 限定移动候选，最多16个点。届时仅列范围内的指定点，均不可选时不补别处。"
+    "省略时在半径内采样。intent 仅传递意图，不生成坐标或命令。"
     "mode:available 可只用名单内当前可见可控的成员，攻击时按各目标取范围内成员。失去控制的成员永不补回。"
     "targetTypes 按具体型号、targetKinds 按类别筛选攻击目标。两者皆可省略，两个都填取交集。"
     "filterGap 列出范围内因筛选未授权的可见型号及其类别。opportunity 限含 attack 的 group 或 available，"
@@ -28,8 +30,15 @@ def _distinct(v):
     )
 
 
+def _position(value):
+    point = cell(value)
+    if any(not 0 <= n <= 65535 for n in point.values()):
+        raise ValueError("expected nonnegative grid coordinates within map bounds")
+    return point
+
+
 def groups(scope, rule, allowed):
-    if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes", "targetKinds"}:
+    if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes", "targetKinds", "destinations"}:
         raise ValueError("unknown scope field")
     units, actions = scope.get("units"), scope.get("actions")
     if not _distinct(units) or len(units) > 64:
@@ -41,6 +50,11 @@ def groups(scope, rule, allowed):
             raise ValueError("ranged actions need positive radius")
     elif "radius" in scope:
         raise ValueError("radius does not constrain an unpositioned action")
+    points = destinations(scope, _position, 16)
+    if points is not None:
+        if not TRAVEL.intersection(actions):
+            raise ValueError("destinations require a movement action")
+        scope = dict(scope, destinations=points)
     mode = scope.get("mode", "group")
     for field in ("targetTypes", "targetKinds"):
         if field in scope and ("attack" not in actions or not _distinct(scope[field])):
@@ -62,6 +76,8 @@ def _eligible(scope, event):
 
 
 def _dest(scope, point, origin):
+    if "destinations" in scope and point not in scope["destinations"]:
+        return False
     return all(distance(point, src) <= scope["radius"] for src in origin)
 
 
@@ -143,6 +159,8 @@ def contains(scope, command, event, view):
 
 
 def _directions(scope, points, before, room):
+    if "destinations" in scope:
+        return [dict(p) for p in scope["destinations"] if _dest(scope, p, points)]
     # A single group click must fit everyone's envelope. Sample its boundary
     # symmetrically. Previously observed ground is an alternative, not a safe zone.
     r = scope["radius"]
@@ -216,7 +234,8 @@ def proposals(scope, event, sample, before, maximum):
     # Do not privilege the first direction when several subjects change together.
     # Complete cardinal/diagonal rings or leave the call to the owner.
     reserved = sum(
-        min(4, len(v)) if a in TRAVEL else int(bool(v)) for a, v in options.items()
+        (len(v) if "destinations" in scope else min(4, len(v))) if a in TRAVEL else int(bool(v))
+        for a, v in options.items()
     )
     if reserved > capacity:
         raise AmbiguousScope("too many simultaneous actions for this local ballot")
@@ -226,7 +245,7 @@ def proposals(scope, event, sample, before, maximum):
         ]
     for action in sorted(TRAVEL & options.keys()):
         count = len(options[action])
-        if count > 4:
+        if count > 4 and "destinations" not in scope:
             moving = len(TRAVEL & options.keys())
             fixed = sum(len(v) for a, v in options.items() if a not in TRAVEL)
             budget = (capacity - fixed) // moving
