@@ -231,6 +231,12 @@ class Delegation:
         selectors, blocked = {}, set()
         for p in self.active.values():
             if intake := self._intake(p):
+                if intake.continuing:
+                    # Last member lost on the same tick as a new arrival: an
+                    # ended formation cannot transfer its authority to a stranger.
+                    narrowed, _ = self.adapter.narrow_scope(p.bindings[0], sample)
+                    if not self.adapter.owned(narrowed, sample):
+                        continue
                 if (self.rt.clock() < p.deadline and p.available
                         and not game_task_rules.ended(p.spec, self.rt.driver, sample, events)
                         and self._condition(p, sample)):
@@ -255,7 +261,8 @@ class Delegation:
 
     def _release_arrival(self, p, q, reason):
         """A new member has only one assignment. No retry, implicit chase or renewal."""
-        if not q or self.active.get(p.name) is not p or not self._intake(p):
+        if (not q or self.active.get(p.name) is not p or not self._intake(p)
+                or self._intake(p).continuing):
             return
         releases = dict.fromkeys(q.changes, reason)
         reduced, removed, _ = self.adapter.yield_scope(p.bindings[0], releases)
@@ -414,7 +421,9 @@ class Delegation:
             if self.registry:
                 # Stop the writer before a replacement can journal or close
                 # another grant. A read-only escort reference claims nothing.
-                claims = {"entity:" + uid: p.name for p in new if not self._intake(p)
+                # A conditional preset is a reservation only on trigger. It yields
+                # members on a positive receipt, never on mere registration.
+                claims = {"entity:" + uid: p.name for p in new if p.via != "direct-task"
                           for b in p.bindings for uid in self.adapter.member_handles(b)}
                 self._retire_intakes(claims)
             self._withdraw([p.name for p in new], "replaced", byStep=step)
@@ -446,10 +455,28 @@ class Delegation:
             if self.active.get(p.name) is p:
                 self._handoff(p, claims)
 
+    def _supersede_members(self, p, claims):
+        """An earlier signal is not a fresh reason to overwrite a newer controller action."""
+        if not p.monitor or not (p.monitor.pending_members or p.monitor.dirty):
+            return
+        hit = {uid for i, b in enumerate(p.bindings) if i not in p.dropped
+               for uid in self.adapter.yield_scope(b, claims)[1]}
+        if not hit:
+            return
+        if p.monitor.dirty:
+            p.monitor.dirty = any(set(group) - hit for group in p.monitor.current.values())
+            if p.monitor.dirty:
+                p.monitor.superseded.update(claims)
+        if p.spec.get("scope", {}).get("eventMembers") == "affected":
+            p.monitor.pending_members = {k:v for k,v in p.monitor.pending_members.items() if k[1] not in hit}
+        else:
+            p.monitor.pending_members.clear()
+
     def _handoff(self, p, receipts):
         """Yield to a successful preset or an explicit takeover of a fresh member."""
         if not receipts or not p.monitor:
             return
+        self._supersede_members(p, receipts)
         if p.monitor.after_direct == "continue":
             if cancel := getattr(self.adapter, "cancel_leg", None):
                 for n, old in enumerate(p.bindings):
@@ -483,14 +510,25 @@ class Delegation:
         for p in list(self.active.values()):
             if not p.monitor or not p.inquiry:
                 continue
+            if p.key in superseded or (not p.key and not job.plan.replaces.isdisjoint(p.inquiry.changes)):
+                # The ballot is invalidated, but the signal is still real. Keep
+                # only the event and original expiry while awaiting a receipt.
+                # Successful handoff clears it; a refusal needs a fresh ballot.
+                q = p.inquiry
+                fresh = (q.deadline > self.rt.clock() and q.invalid < q.commands.keys()
+                         and all(self.changes.get(k) == revision for k, revision in q.changes.items()))
+                if fresh and p.monitor.current:
+                    p.monitor.dirty = True
+                if fresh and (trigger := q.event.get("trigger")):
+                    for uid in trigger["members"]:
+                        p.monitor.pending_members.setdefault(
+                            (trigger["kind"], uid), (trigger["tick"], p.inquiry.deadline))
             if p.key in superseded:
                 # Unselected, never sent. Release the slot even on its last use.
                 p.used -= 1
-                p.monitor.dirty = bool(p.monitor.current)
                 self.rt.cancel({p.key}, "pending-preset")
             elif not p.key and not job.plan.replaces.isdisjoint(p.inquiry.changes):
                 p.inquiry.invalid.update(p.inquiry.commands)
-                p.monitor.dirty = bool(p.monitor.current)
                 p.monitor.handled = frozenset()
 
     def _drop(self, p, reason, **fields):
@@ -514,13 +552,16 @@ class Delegation:
         # even if that command has not reached the engine yet.
         for claim in job.plan.replaces:
             self.changes[claim] = job.registered
+        claims = dict.fromkeys(job.plan.replaces, job.key)
+        for p in self.active.values():
+            self._supersede_members(p, claims)
         if keys := {
             p.key
             for p in self.active.values()
             if p.key and not self.rt.by_id[p.key].plan.replaces.isdisjoint(job.plan.replaces)
         }:
             self.rt.cancel(keys, "direct-order")
-        self._retire_intakes(dict.fromkeys(job.plan.replaces, job.key))
+        self._retire_intakes(claims)
 
     def _condition(self, p, sample):
         rule = p.spec["when"]
@@ -592,6 +633,16 @@ class Delegation:
                 result.update(self.adapter.opportunities(binding, sample))
         return result
 
+    def _event_members(self, p, sample):
+        # A member signal is independent of the target list. An adapter can
+        # only nominate live members of an explicit binding, never more actors.
+        eligible = getattr(self.adapter, "event_members", None)
+        handles = getattr(self.adapter, "member_handles", None)
+        if not p.monitor.reconsider or not eligible or not handles:
+            return set()
+        return {uid for i, b in enumerate(p.bindings) if i not in p.dropped
+                for uid in eligible(b, sample) if uid in handles(b)}
+
     def preflight(self, job, previous, current):
         """A writer-only snapshot can invalidate any older permit, never trigger a new task."""
         if current.world.get("terminal"):
@@ -617,7 +668,9 @@ class Delegation:
                 self._narrow(p, current)
                 if p.monitor and self.active.get(p.name) is p:
                     possible = self._opportunities(p, current) if self._condition(p, current) else {}
-                    p.monitor.restrict(possible)
+                    independent = (self._event_members(p, current)
+                                   if p.monitor.pending_members and self._condition(p, current) else ())
+                    p.monitor.restrict(possible, independent)
             except (ValueError, KeyError, AttributeError, IndexError, TypeError, OverflowError):
                 self._drop(p, "unverified-task-end", checkedFrame=current.tick)
         if job.clearance:
@@ -694,7 +747,11 @@ class Delegation:
                 rule = p.spec["when"]
                 if p.monitor:
                     eligible = self._opportunities(p, sample) if level else {}
-                    match = p.monitor.advance(eligible, sample, p.busy or self._reserved(p), events)
+                    signal = p.monitor.pending_members or any(e["kind"] in p.monitor.reconsider for e in events)
+                    independent = self._event_members(p, sample) if level and signal else ()
+                    match = p.monitor.advance(eligible, sample, p.busy or self._reserved(p),
+                                              events if level else (), independent=independent, lifetime=self.ttl,
+                                              affected_only=p.spec["scope"].get("eventMembers") == "affected")
                     matches = [match] if match else []
                 elif "event" in rule:
                     # The actor chose raw events, not a debounced notification.
@@ -783,13 +840,15 @@ class Delegation:
                 plan = game_dispatch.describe(self.rt.driver, command, sample)
                 if not plan.replaces or plan.pieces:
                     raise ValueError("local option must be a scoped atomic action")
+                if p.monitor and not event.get("trigger") and not plan.replaces.isdisjoint(p.monitor.superseded):
+                    continue
                 candidates[LETTERS[len(candidates)]] = (n, command, plan.replaces)
                 changes.update({key: self.changes.get(key) for key in plan.replaces})
         if not candidates:
             self._log(p, "unavailable", event=event, notice=True)
             return
         self.serial += 1
-        if intake := self._intake(p):
+        if (intake := self._intake(p)) and not intake.continuing:
             (intake.reserved,) = {uid for group in p.monitor.current.values() for uid in group}
         p.busy = True
         q = Inquiry(
@@ -799,7 +858,8 @@ class Delegation:
             len(self.rt.events),
             candidates,
             changes,
-            min(p.deadline, sample.clock + self.ttl),
+            min(p.deadline, sample.clock + self.ttl,
+                p.monitor.trigger_deadline if p.monitor and event.get("trigger") else float("inf")),
             self.serial,
             before=before,
             scope=self._display_spec(p)["scope"] if p.via == "qwen-mission" else None,

@@ -1,6 +1,7 @@
 """Read-only, actor-chosen strategy review. No command or grant parser here."""
 
 import game_conditions
+import game_tempo
 import game_supply
 
 
@@ -70,7 +71,8 @@ class StrategyWatch:
         self.source = report["requestId"]
         self.cursor = cursor
         self.deadline = sample.clock + self.lifetime
-        self.release_at = sample.clock + self.group_seconds
+        self.release_at = game_tempo.routine(self.rt, sample) + self.group_seconds
+        self.release_wall = sample.clock + self.lifetime / 2
         self.deferred = None
         self.signal = None
         self.rules = rules
@@ -136,7 +138,8 @@ class StrategyWatch:
             break
         if not baseline:
             self.cursor = len(self.rt.events)
-            if not self.signal and self.deferred and sample.clock >= self.release_at:
+            if not self.signal and self.deferred and (game_tempo.routine(self.rt, sample) >= self.release_at
+                                                      or self.rt.clock() >= self.release_wall):
                 self.observed_at, self.signal = self.deferred
 
     def on_focus(self, sample, event):

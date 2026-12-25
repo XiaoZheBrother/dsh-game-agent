@@ -80,7 +80,8 @@ def present(packet):
             facts["协同"] = {"together":"范围内", "apart":"已脱节", "unknown":"位置未确认",
                              "lost":"参照组已离队"}[cohesion["state"]] + "，参照成员只读"
         if intake := packet["scope"].get("intake"):
-            facts["新增接管"] = "只派遣本次列出的成员，移动提交不证明到达"
+            facts["新增接管"] = ("符合条件的新成员已加入当前委托，限本次列出的执行者"
+                            if intake.get("continuing") else "只派遣本次列出的成员，移动提交不证明到达")
             if set(intake["awaitingView"]).intersection(mine):
                 facts["可见性"] = "已授权为这次派遣定位，切镜后仍须核实"
         if "radius" in packet["scope"]:
@@ -175,7 +176,7 @@ def preflight(request, view, *, locating=False):
 
 class Field:
     scope_help = ra2_mission.HELP
-    member_events = frozenset({"damage"})
+    member_events = frozenset({"damage", "joined"})
 
     @staticmethod
     def interrupted_handles(previous, current):
@@ -390,7 +391,7 @@ class Field:
     @classmethod
     def _visible(cls, binding, sample):
         scope, bound = binding
-        if "_intake" in scope:
+        if "_intake" in scope and not scope["_intake"].continuing:
             return cls._arrivals(scope, bound, sample)
         if link := scope.get("_escort"):
             state, _, positions, _ = cls._measure(scope, sample)
@@ -417,6 +418,12 @@ class Field:
             bound = {i:bound[i] for i in visible}
         try:
             if scope["units"] and identities(sample.world, scope, require_visible=True) == bound:
+                if "area" in scope:
+                    mine = entities(sample.world, "owned")
+                    subset = [uid for uid in scope["units"] if ra2_mission.inside(scope, mine[uid]["cell"])]
+                    if not subset or (subset != scope["units"] and scope.get("mode") != "available"):
+                        return None
+                    scope = dict(scope, units=subset)
                 return scope
         except (KeyError, TypeError, ValueError):
             pass
@@ -427,7 +434,7 @@ class Field:
         if not scope:
             return {}
         result = ra2_mission.choices(scope, sample.world)
-        if "_intake" in scope:
+        if "_intake" in scope and not scope["_intake"].continuing:
             result["@arrival"] = tuple(scope["units"])
         if scope.get("_apart"):
             actions = set(scope["actions"]) - {"attack"}
@@ -477,8 +484,34 @@ class Field:
             return uid,detail
 
     @classmethod
-    def expand_scope(cls, binding, event, sample, before):
+    def event_members(cls, binding, sample):
         scope = cls._visible(binding, sample)
+        if not scope or ("_intake" in scope and not scope["_intake"].continuing):
+            return ()
+        if set(scope["actions"]) - ra2_mission.RANGED:
+            return tuple(scope["units"])
+        if set(scope["actions"]) & ra2_mission.TRAVEL:
+            groups = ([dict(scope, units=[u]) for u in scope["units"]]
+                      if scope.get("eventMembers") == "affected" else [scope])
+            return tuple(u for g in groups if ra2_mission._directions(
+                g, ra2_mission._points(g, sample.world), None, 1) for u in g["units"])
+        return ()
+
+    @classmethod
+    def _event_scope(cls, binding, event, sample):
+        scope = cls._visible(binding, sample)
+        if not scope or not (signal := event.get("trigger")):
+            return scope
+        members = [uid for uid in scope["units"] if uid in signal["members"]]
+        if not members:
+            return None
+        if scope.get("eventMembers") == "affected":
+            scope = dict(scope, units=members)
+        return scope
+
+    @classmethod
+    def expand_scope(cls, binding, event, sample, before):
+        scope = cls._event_scope(binding, event, sample)
         if not scope:
             return
         for params in ra2_mission.proposals(scope, event, sample, before, 16):
@@ -490,14 +523,15 @@ class Field:
     @classmethod
     def within_scope(cls, binding, command, event, sample):
         scope, bound = binding
-        if "_escort" in scope or "_intake" in scope:
-            selected = cls._visible(binding, sample)
+        if "_escort" in scope or "_intake" in scope or "area" in scope or event.get("trigger"):
+            selected = cls._event_scope(binding, event, sample)
             if not selected:
                 return False
             scope = selected
         if command.get("locateNew") and not ("_intake" in scope and scope["_intake"].locate):
             return False
         if (event.get("kind")==game_mandate.EVENT and command["params"].get("action")!="attack"
+                and not event.get("trigger")
                 and not set(cls.opportunities(binding, sample)).intersection(event["ids"])):
             return False
         return (all(i in bound and command["boundMembers"].get(i) == bound[i] for i in command["params"]["units"])

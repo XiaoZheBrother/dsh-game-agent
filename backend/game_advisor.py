@@ -12,6 +12,7 @@ import math
 import threading
 import time
 import game_supply
+import game_tempo
 from collections import deque
 
 from game_realtime import compact
@@ -163,9 +164,9 @@ class Advisor:
                 self.pending.append(("strategy", "", step, self.epoch))
                 self.cv.notify()
             elif (not self.pending and not (self.watch and self.in_strategy) and (
-                    not monitoring and sample.clock - self.last_scheduled >= self.interval
+                    not monitoring and game_tempo.routine(self.rt, sample) - self.last_scheduled >= self.interval
                     and (not self.strategy_due or self.strategy_due()))):
-                self.last_scheduled = sample.clock
+                self.last_scheduled = game_tempo.routine(self.rt, sample)
                 self.pending.append(("strategy", "", step, self.epoch))
                 self.cv.notify()
 
@@ -248,7 +249,7 @@ class Advisor:
                     self.in_strategy = True
                     signal, self.recheck = self.recheck, None
                     # Waiting behind a slow guide must not consume the next interval.
-                    self.last_scheduled = self.rt.clock()
+                    self.last_scheduled = game_tempo.routine(self.rt)
                 sample, step, state, images = self.latest
                 cursor = state.get("observedThrough", len(self.rt.events))
                 revision = self.recent.revision

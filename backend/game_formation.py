@@ -33,7 +33,7 @@ def flexible(scope):
 
 def viable(scope, size):
     if intake := scope.get("_intake"):
-        return bool(size or intake.remaining)
+        return bool(size or (not intake.continuing and intake.remaining))
     return size >= scope.get("minMembers", 1)
 
 
@@ -132,6 +132,7 @@ class Intake:
     locate: bool
     admitted: dict = field(default_factory=dict)
     reserved: str | None = None
+    continuing: bool = False
 
     @classmethod
     def compile(cls, spec, decode):
@@ -156,12 +157,15 @@ class Intake:
 
     def public(self, pending, visible):
         return dict(admitted=len(self.admitted), remaining=self.remaining,
-                    awaitingView=[uid for uid in pending if uid not in visible],
-                    firstSeen={uid: self.admitted[uid].tick for uid in pending})
+                    **({"continuing": True} if self.continuing else {}),
+                    awaitingView=[uid for uid in pending if uid in self.admitted and uid not in visible],
+                    firstSeen={uid: self.admitted[uid].tick for uid in pending if uid in self.admitted})
 
     def conflicts(self, pending, since, tick, ids, describe, distance):
         """A late native check may predate a public birth that already opened a vote."""
         for uid in pending:
+            if uid not in self.admitted:
+                continue  # An original, explicitly named member.
             first = self.admitted[uid]
             if tick > first.tick or uid not in ids:
                 continue

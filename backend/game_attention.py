@@ -6,6 +6,7 @@ import unicodedata
 from time import time
 
 import game_conditions
+import game_tempo
 from game_world import passive_roster_event, repeated_notice
 
 PROTOCOL = """本局持续采样，只有局势变化才需要下一轮。无需用短间隔轮询。空对象或 wait:{} 表示等相关变化。wait.stopOn 可订阅事件，wait.until 可写与 when.test 相同的公开事实判断，wait.durationMs 仅在确实需要定时复查时填写。wait.reviewMs 可指定无进展时的复查间隔。等候不会阻塞已授权动作，紧急变化或操作未达预期会打断等候。screen:true 是下一次唤醒时附图，不单独触发新轮。需要立即接着决策可用 wait.durationMs=0。note 供队友下次阅读；有新的紧急交接可同时给 notify:[对方分工名]。只交接信息，不能代别人下令。"""
@@ -113,7 +114,7 @@ class Watch:
         self.edges = Edges(getattr(loop.tools, "continuous_signals", ()))
         self.scanned = 0
         self.wake = {"reason": "initial"}
-        self.last_progress = self.rt.clock()
+        self.last_progress = game_tempo.routine(self.rt)
         self.last_strategy = 0
         self.last_material = 0
         self.stalls = set()
@@ -171,7 +172,7 @@ class Watch:
             if (not self.edges.new(event) or passive_roster_event(event)) and kind not in (wait.get("stopOn") or ()):
                 continue
             if kind in ("start", "hud", "production-ready", "joined", "arrived", "support-change"):
-                self.last_progress = self.rt.clock()
+                self.last_progress = game_tempo.routine(self.rt, sample)
             if kind in (
                 "start",
                 "hud",
@@ -242,7 +243,7 @@ class Watch:
                     tracks = list(self.rt.progress.tracks.items())
                 active = set()
                 for key, track in tracks:
-                    if self.loop.mine(key) and track.unchanged is not None and sample.clock - track.unchanged >= 5:
+                    if self.loop.mine(key) and track.unchanged is not None and game_tempo.stationary(self.rt, sample, track) >= 5:
                         active.add(key)
                 if active - self.stalls:
                     wake = {"reason": "stalled", "ids": sorted(active - self.stalls)}
@@ -251,8 +252,9 @@ class Watch:
             if not wake and now >= deadline:
                 wake = {"reason": "requested"}
             due = self.last_progress + review / 1000 if review is not None else float("inf")
-            if now >= due:
-                self.last_progress = now
+            review_now = game_tempo.routine(self.rt, sample) if game_tempo.hz(self.rt) else now
+            if review_now >= due:
+                self.last_progress = review_now
                 wake = dict(wake or {"reason": "review"}, checkProgress=True)
             if wake:
                 self.wake = dict(wake, frame=sample.tick, at=time())
@@ -272,4 +274,6 @@ class Watch:
             # Snapshot identity matters even if this frame did not produce an event.
             with self.rt.cv:
                 if self.rt.latest is sample and len(self.rt.events) == stop and not self.rt.end.is_set():
-                    self.rt.cv.wait(min(1, max(0, min(deadline, due) - self.rt.clock())))
+                    # New samples notify the condition, even while the world clock is stopped.
+                    poll = 1 if game_tempo.hz(self.rt) else due - self.rt.clock()
+                    self.rt.cv.wait(min(1, max(0, min(deadline - self.rt.clock(), poll))))

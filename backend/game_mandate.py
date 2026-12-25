@@ -57,7 +57,7 @@ GUIDE = (
     '\n只有上述 opportunity+scope 在 lifetime:"session" 时还可省略 uses，跨命令持续到你收回、'
     'until 命中、本地交还、失去成员或本局会话结束。无需定期续签，不能跨局或重连。'
     '不同编队用不同 id，普通编队同名重授才会更换名单，不自动拉入新成员。'
-    '可在 when 加 reconsiderOn 事件名数组，当前可行动成员发生指定事件时可重新判断。'
+    '可在 when 加 reconsiderOn 事件名数组。成员事件可独立触发已有权限内的选择，未授予的动作不会自动开放。'
     'leftMs 或 leftUses 为 null 表示未另限，eligibleNow 为当前可选范围，covered 仅表示已交本地处理。'
 )
 
@@ -70,7 +70,9 @@ class Monitor:
     dirty: bool = False
     handled: frozenset = frozenset()
     reconsider: frozenset = frozenset()
-    trigger: dict | None = None
+    pending_members: dict = field(default_factory=dict)
+    superseded: set = field(default_factory=set)
+    trigger_deadline: float = 0
 
     @classmethod
     def from_rule(cls, rule, mission, adapter):
@@ -96,31 +98,51 @@ class Monitor:
         return cls(rule.get("exceptionsOnly", False), rule.get("afterDirect", "yield"),
                    reconsider=frozenset(events))
 
-    def advance(self, eligible, sample, busy, events=()):
+    def advance(self, eligible, sample, busy, events=(), *, independent=(), lifetime=None, affected_only=False):
         # The adapter supplies stable visible opportunity IDs -> bound actors.
         # Positions/health can drift without causing repeated commands. A gap
         # is observed even while busy; only the latest live set can be offered.
+        independent = set(independent)
         if eligible != self.current:
-            self.trigger = None
+            self.superseded.clear()
             self.current = eligible
             self.handled = self.handled.intersection(eligible)
             self.dirty = bool(eligible)
-        if self.reconsider and eligible:
-            actors = {i for group in eligible.values() for i in group}
+        if self.reconsider:
+            actors = {i for group in eligible.values() for i in group} | independent
+            self.pending_members = {k: v for k, v in self.pending_members.items()
+                                    if k[1] in actors and sample.clock < v[1]}
             for event in events:
                 affected = actors.intersection(map(str, event.get("ids", ())))
                 if event.get("kind") in self.reconsider and affected:
-                    self.trigger = dict(kind=event["kind"], members=sorted(affected), tick=sample.tick)
-        if not (self.dirty or self.trigger) or busy:
+                    if not affected_only:
+                        self.superseded.clear()
+                    deadline = sample.clock + lifetime if lifetime is not None else float("inf")
+                    for uid in sorted(affected):
+                        self.pending_members[event["kind"], uid] = sample.tick, deadline
+        if not (self.dirty or self.pending_members) or busy:
             return None
-        self.dirty = False
+        trigger = None
+        if self.pending_members:
+            # One decision per distinct signal, with deadlines per affected member.
+            # Coalesce repeat hits on the same member only. Never lose a simultaneous arrival.
+            (kind, _), (tick, self.trigger_deadline) = next(iter(self.pending_members.items()))
+            members = sorted(uid for (name, uid), value in self.pending_members.items()
+                             if name == kind and value == (tick, self.trigger_deadline))
+            for uid in members:
+                del self.pending_members[kind, uid]
+            trigger = dict(kind=kind, members=members, tick=tick)
+        self.dirty = bool(affected_only and trigger and self.dirty and any(
+            set(group).isdisjoint(trigger["members"]) for group in eligible.values()))
         self.handled = frozenset()
-        trigger, self.trigger = self.trigger, None
         return {"kind": EVENT, "ids": sorted(eligible), "tick": sample.tick,
                 **({"trigger": trigger} if trigger else {})}
 
-    def restrict(self, eligible):
+    def restrict(self, eligible, independent=()):
         """A writer check can only remove coverage, never add a target or offer work."""
+        if self.pending_members:
+            allowed = set(independent).union(*eligible.values())
+            self.pending_members = {k:v for k,v in self.pending_members.items() if k[1] in allowed}
         narrowed = {}
         for key, actors in self.current.items():
             remain = tuple(i for i in actors if i in eligible.get(key, ()))
@@ -130,7 +152,6 @@ class Monitor:
             self.handled = frozenset(k for k in self.handled if k in narrowed and narrowed[k] == self.current[k])
             self.current = narrowed
             self.dirty = bool(narrowed)
-            self.trigger = None
 
     def detach(self, removed):
         """Project the visible set now. Do not re-offer an unchanged sibling decision."""
@@ -140,9 +161,7 @@ class Monitor:
             if (remaining := tuple(i for i in actors if i not in removed))
         }
         self.dirty = bool(self.current) and self.dirty
-        if self.trigger:
-            kept = [uid for uid in self.trigger["members"] if uid not in removed]
-            self.trigger = dict(self.trigger, members=kept) if kept else None
+        self.pending_members = {k:v for k,v in self.pending_members.items() if k[1] not in removed}
         self.handled = frozenset()
 
     def covers(self, ids):

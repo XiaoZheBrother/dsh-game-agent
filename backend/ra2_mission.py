@@ -23,7 +23,11 @@ HELP = (
     "只允许 move、attack-move 中一种或两种，可另含 attack。起步、实测到达后，它可自主从未到且范围内的指定点选下一步，"
     "也可不动或交还。成员需要在镜头内才可下令。visitRadius 按该次接令成员同时与目标点相距格数核对，"
     "中途改攻不算到达，点全部走完即交还。journey 记录进度。未设置 visitRadius 时不触发自主走点。"
-    "本游戏 reconsiderOn 支持 damage（可行动成员受击）。"
+    "局部战斗可同时授权多种动作；用 when.reconsiderOn:[\"damage\"] 允许成员受击时即使无可选敌人也能自行决定是否调位等。"
+    "scope.eventMembers 可填 affected（仅 mode:available），有成员事件时只操作当次受影响者。"
+    "可选 scope.area:{center:{x,y},radius} 限制执行者、目的地和选中的目标位置；不约束游戏自行寻路。"
+    "可选 scope.includeNew:{types,center,radius,limit}，在 available 的原名单上持续接管符合条件的新增成员。"
+    "只认登记后首次出现的成员，累计最多 limit 名，退出不补回。原队无人时终止。也可在 reconsiderOn 加 joined 让副官判断新成员。"
     "只认当前能确认的可见敌人。半径约束每次点选，不保证游戏寻路或追击范围。"
     "\n可选：group 加 minMembers:正整数，减员后原成员仍够数才延续，仍需余部全体可见；不足则交还。"
     "opportunity 可加 scope.escort:{peers:[另组己方ID],maxGap, resumeGap?,apartActions?,rally?}。"
@@ -55,7 +59,8 @@ def _position(value):
 
 def groups(scope, rule, allowed):
     if scope.keys() - {"units", "actions", "radius", "mode", "targetTypes", "targetKinds", "destinations",
-                       "visitRadius", "reference", "minMembers", "escort", "reinforcements"}:
+                       "visitRadius", "reference", "minMembers", "escort", "reinforcements",
+                       "includeNew", "area", "eventMembers"}:
         raise ValueError("unknown scope field")
     units, actions = scope.get("units"), scope.get("actions")
     if not _distinct(actions) or not set(actions) <= allowed:
@@ -88,6 +93,27 @@ def groups(scope, rule, allowed):
             raise ValueError("too many reinforcement destinations for one ballot")
         scope = dict(scope, destinations=points)
     mode = scope.get("mode", "group")
+    signals = set(rule.get("reconsiderOn", ()))
+    if "area" in scope:
+        area = scope["area"]
+        if (not isinstance(area, dict) or set(area) != {"center","radius"}
+                or type(area["radius"]) is not int or not 0 <= area["radius"] <= 65535):
+            raise ValueError("area requires a center and a nonnegative radius")
+        scope = dict(scope, area=dict(center=_position(area["center"]),radius=area["radius"]))
+    if "includeNew" in scope:
+        if (rule.get("event") != EVENT or mode != "available" or rule.get("afterDirect","yield") != "yield"
+                or "visitRadius" in scope):
+            raise ValueError("includeNew needs available opportunity, direct takeover and no itinerary")
+        more = game_formation.Intake.compile(scope["includeNew"], _position)
+        if more.locate or len(units) + more.limit > 64:
+            raise ValueError("includeNew only controls visible members and at most 64 total")
+        more.continuing = True
+        scope = dict(scope, _intake=more)
+    if "joined" in signals and "includeNew" not in scope:
+        raise ValueError("joined requires includeNew")
+    if "eventMembers" in scope and (mode != "available" or not signals
+            or scope["eventMembers"] != "affected" or "visitRadius" in scope):
+        raise ValueError("eventMembers:affected requires available and reconsiderOn without itinerary")
     if "escort" in scope:
         link = scope["escort"]
         if rule.get("event") != EVENT or not isinstance(link, dict):
@@ -112,7 +138,7 @@ def groups(scope, rule, allowed):
             raise ValueError("too many waypoint actions for a ballot")
         scope = dict(scope, _journey=Waypoints(tuple(points), radius))
     if rule.get("event") == EVENT and (("attack" not in actions and "_journey" not in scope
-                                          and not intake and not scope.get("escort", {}).get("apartActions"))
+                                          and not signals and not intake and not scope.get("escort", {}).get("apartActions"))
                                          or mode not in ("group","available")):
         raise ValueError("opportunity needs attack, visitRadius, apartActions or reinforcements and group or available")
     if mode in ("group","available"):
@@ -129,7 +155,14 @@ def _eligible(scope, event):
     return len(hit) if scope["units"][0] in hit else 0
 
 
+def inside(scope, point):
+    area = scope.get("area")
+    return not area or distance(_position(point), area["center"]) <= area["radius"]
+
+
 def _dest(scope, point, origin):
+    if not inside(scope, point):
+        return False
     if (trip := scope.get("_journey")) and (
             point not in trip.offered() or all(distance(point, src) <= trip.tolerance for src in origin)):
         return False
@@ -168,7 +201,7 @@ def choices(scope, view, *, gaps=None):
     for uid, target in seen.items():
         if (uid in mine or type(target.get("owner")) is not int
                 or target["owner"] == view["player"] or target.get("health",1) <= 0
-                or not _visible_enemy(target, (), scope["radius"])):
+                or not _visible_enemy(target, (), scope["radius"]) or not inside(scope, target["cell"])):
             continue
         nearby = tuple(k for k, pos in origins.items() if distance(pos, target["cell"]) <= scope["radius"])
         if nearby and (len(nearby) == len(units) or scope.get("mode") == "available"):
@@ -197,6 +230,8 @@ def contains(scope, command, event, view):
         return False
     keys = {"action", "units"}
     try:
+        if "area" in scope and not all(inside(scope, point) for point in _points(scope, view)):
+            return False
         if action in TRAVEL:
             return params.keys() == keys | {"cell"} and _dest(
                 scope, cell(params["cell"]), _points(scope, view)
@@ -210,7 +245,7 @@ def contains(scope, command, event, view):
                     and target not in entities(view, "owned")
                     and type(seen.get("owner")) is int and seen["owner"] != view["player"]
                     and seen.get("health",1)>0
-                    and _allows(scope, seen)
+                    and _allows(scope, seen) and inside(scope, seen["cell"])
                     and _visible_enemy(seen, _points(scope, view), scope["radius"]))
         return params.keys() == keys
     except (TypeError, KeyError, ValueError):
@@ -225,6 +260,10 @@ def _directions(scope, points, before, room):
     r = scope["radius"]
     low = {k: max(0, max(p[k] for p in points) - r) for k in ("x", "y")}
     high = {k: min(p[k] for p in points) + r for k in ("x", "y")}
+    if area := scope.get("area"):
+        for k in low:
+            low[k] = max(low[k], area["center"][k] - area["radius"])
+            high[k] = min(high[k], area["center"][k] + area["radius"])
     if any(low[k] > high[k] for k in low):
         return []
     center = {k: sum(p[k] for p in points) // len(points) for k in low}
@@ -235,6 +274,7 @@ def _directions(scope, points, before, room):
             p not in unique
             and p not in points
             and all(low[k] <= p[k] <= high[k] for k in low)
+            and _dest(scope, p, points)
         ):
             unique.append(p)
 

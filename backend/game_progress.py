@@ -105,6 +105,7 @@ class Track:
     cells: tuple = ()
     unchanged: float | None = None
     remaining: int | None = None
+    unchanged_tick: int | None = None
 
 
 class Progress:
@@ -181,6 +182,7 @@ class Progress:
             cells = tuple(known[uid] for uid in move.members)
             if track.cells != cells:
                 track.unchanged = sample.clock
+                track.unchanged_tick = sample.tick
                 track.cells = cells
             track.remaining = self.driver.distance_to(move, cells)
             if track.remaining <= move.tolerance:

@@ -65,6 +65,10 @@ python backend/ra2_play.py --mode campaign --skill "D:/my-ra2/.agents/skills/ra2
 
 ### 让游戏一直观察，角色按需思考
 
+单局可选 `--incremental-updates`。每步第一条保留完整基准，同一步后续消息分别与这条基准相比较。`relative.same` 中的对象只列变化字段，`relative.clear` 标出不再提供的字段。按 ID 维护的表用 `put` 替换整行、`out` 移出该表。离开可见表不能判定阵亡。后续补充不会越过操作回执、改变下令权限或复用上一步的基准。`wire-updates.jsonl` 统计的是字符数。
+
+游戏有可靠的逻辑帧时，可用 `--reference-hz` 指定常速每秒逻辑帧数。例行复查、进度停滞和非紧急汇总按游戏进度计时。显式等待、有效期、撤销、超时和发令前检查仍按现实时间。紧急事件随观测唤醒。可用 `--playback-hz` 另外记录实玩帧速，两项参数均不会操作游戏菜单。离线剪辑可用 `game_tempo.Playback` 映射游戏区间和解说起点，游戏声按相同比例保调变速，解说保持原速。
+
 在五角色命令后加 `--event-driven`。本地持续采样，角色在事件到达、关注条件满足、回执异常或长时间没有进展时重新判断。原有启动方式默认不变。
 
 - 角色返回 `wait: {}` 等待相关变化。用 `wait.stopOn` 选择事件，用 `wait.until` 订阅当前游戏公开的事实，用 `wait.reviewMs` 约定停滞复查时间。需要定时唤醒时再填 `wait.durationMs`。单独请求截图会在下次唤醒时附图。
@@ -75,6 +79,10 @@ python backend/ra2_play.py --mode campaign --skill "D:/my-ra2/.agents/skills/ra2
 接入其他游戏时，复用 `game_attention` 的唤醒和 `game_local_advice` 的异步建议模块，由适配器提供公开观察、事件分发和身份校验。检查输出目录的 `wake.jsonl`、`local-advice.jsonl` 与各分工的输入记录，可区分建议生成和实际送达。操作结果仍以游戏回执为准。
 
 ### 可撤销的局内授权
+
+持续任务可在一份 `scope.actions` 中明确开放多项局部操作，具体允许哪些由角色选择。可选的 `area: {center, radius}` 限定本次发令时的成员、目标和落点，无法保证单位后续寻路。指定 `when.reconsiderOn: ["damage"]` 后，即使没有可见目标，副官也能在已有权限内考虑非攻击动作，仍可不下令或交还。使用 `mode: "available"` 时可另选 `eventMembers: "affected"` 仅指挥当次受影响的队员。
+
+新增单位默认不接管。已有编队可显式使用 `includeNew: {types, center, radius, limit}` 接收登记后首次出现的匹配成员，并可订阅 `joined`。总人数上限含原名单，名额用完不会因减员重置。最后一名失控时任务终止。若只需要等待后续新编队，仍使用原有的一次性 `reinforcements`。这两种权限都要由角色自行发起。
 
 在上述多角色、事件驱动、本地建议模式下加 `--local-delegation`，只开放工具。开局没有任何授权。操作者自行决定是否在答复的 `delegate` 数组中提供授权名、触发条件、选项、时限和次数。本地模型只能择一、放弃或交回。用 `revoke` 指定授权名可撤回尚未提交的操作。
 

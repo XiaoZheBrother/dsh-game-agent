@@ -16,6 +16,8 @@ import game_dispatch
 import game_entry
 import game_response_review
 import game_study
+import game_updates
+import math
 import ra2_campaign_memory
 import ra2_attention
 import ra2_selection
@@ -74,6 +76,9 @@ def options(argv=None, *, default_mode="campaign"):
     )
     p.add_argument("--commentary-model", help="Optional separate speech author for --crew only.")
     p.add_argument("--event-driven", action="store_true", help="Wake the active crew on changes and actor watches.")
+    p.add_argument("--reference-hz", type=float, help="Routine reviews use this many world ticks per normal second.")
+    p.add_argument("--playback-hz", type=float, help="Expected game ticks/s for restoring the recorded footage.")
+    p.add_argument("--incremental-updates", action="store_true", help="Encode live changes against this step's opening snapshot.")
     p.add_argument("--local-advice-port", type=int, help="Private loopback llama.cpp, GAME_ADVICE_KEY required.")
     p.add_argument("--local-model-id", help="Local model label for matching past collaboration evidence. Does not select a server.")
     p.add_argument("--local-benchmark", type=Path, help="Optional offline counts for this game/mode/model/build. No grants.")
@@ -110,6 +115,10 @@ def options(argv=None, *, default_mode="campaign"):
         help="Review stale scene commentary before playback (milliseconds from observation).",
     )
     args = p.parse_args(argv)
+    if any(v is not None and (not math.isfinite(v) or v <= 0) for v in (args.reference_hz, args.playback_hz)):
+        p.error("game clock rates must be finite and positive")
+    if args.playback_hz and not args.reference_hz:
+        p.error("--playback-hz requires --reference-hz")
     if args.mode and len(args.mode) != 1:
         p.error("specify --mode only once")
     args.mode = args.mode[0] if args.mode else default_mode
@@ -154,6 +163,7 @@ act(action,unit 或 units,视动作可给 cell、target、type、count)；order-
 
 
 class CampaignTools:
+    wire_tables = ("mine", "inViewOthers")
     attention_route = staticmethod(ra2_attention.route)
     branch_help = ra2_attention.HELP
     continuations = staticmethod(ra2_attention.continuations)
@@ -660,6 +670,8 @@ def run_owned(args):
     # The controller and recovery share a single write-through receipt observer.
     journal_log = search or trace
     rt = Runtime(driver, journal_log, args.sample_ms / 1000)
+    rt.reference_hz = getattr(args, "reference_hz", None)
+    rt.incremental_updates = getattr(args, "incremental_updates", False)
     driver.event_driven = driven
     eyes = PlayerEyes(
         rt, lambda: driver.optics.image(driver.page), root / "决策画面", trace, ocr=args.ocr
@@ -898,6 +910,11 @@ def run_owned(args):
             intro += "\n" + tools.reaction_tools
         tools.manual += "\n" + tools.reaction_tools
         intro += book.intro() + campaign_intro
+        if rt.incremental_updates:
+            intro += "\n" + game_updates.PROTOCOL
+        if rt.reference_hz:
+            intro += (f"\n无进展复查和例行态势观察按每 {rt.reference_hz:g} 个游戏帧折算一秒。"
+                      "明确的等待时长、授权有效期、撤回及安全检查按实际时间计算，事件实时报告。")
         if study and not team_mode:
             intro += study.opening("solo")
         atomic(
@@ -928,6 +945,9 @@ def run_owned(args):
                 "study": reading,
                 "channel": args.channel,
                 "observationMs": args.sample_ms,
+                "referenceHz": rt.reference_hz,
+                "captureHz": getattr(args, "playback_hz", None),
+                "incrementalUpdates": rt.incremental_updates,
                 "eventDriven": driven,
                 "localAdviceOnly": bool(sidecar_config) and not enable_local,
                 "localDelegation": enable_local,

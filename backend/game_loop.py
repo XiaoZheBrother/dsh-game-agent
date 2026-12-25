@@ -6,6 +6,7 @@ from threading import Thread
 
 import game_conditions
 import game_dispatch
+import game_updates
 from game_realtime import atomic, compact
 from game_turn import COMMAND_FIELDS, VOICE_FIELDS, InvalidEnvelope, Turn, unique
 from game_world import EventWindow, attribution, passive_roster_event, repeated_notice
@@ -443,7 +444,10 @@ class Loop:
             packet["replyFormat"] = hint
         self.defer(self.log, "inputs", {"at": time.time(), "input": packet, "image": picture})
         self.inspect = bool(vision and not picture)
-        return compact(for_actor(packet, self.wire_state)), paths
+        wire = compact(for_actor(packet, self.wire_state))
+        # Freeze exactly what was sent. The engine and advisors keep their full state.
+        self.anchor = json.loads(wire) if getattr(self.rt, "incremental_updates", False) else None
+        return wire, paths
 
     def mission_delta(self, packet):
         """Actor conversations persist. Only send unchanged detail once per conversation.
@@ -540,11 +544,21 @@ class Loop:
             hint = self.reply_format()
             if hint:
                 packet["replyFormat"] = hint
-            return for_actor(packet, self.wire_state)
+            wire = for_actor(packet, self.wire_state)
+            if anchor := getattr(self, "anchor", None):
+                brief = game_updates.update(anchor, wire, getattr(self.tools, "wire_tables", ()))
+                self.defer(self.log, "wire-updates", dict(step=step, frame=latest.tick,
+                           base=anchor["now"].get("frame"), fullChars=len(compact(wire)),
+                           sentChars=len(compact(brief)), incremental=brief is not wire))
+                return brief
+            return wire
 
         return poll
 
     def prepare_supplement(self, packet, sample):
+        if getattr(self, "anchor", None):
+            progress, outstanding, outcomes, waiting, _ = self.work_snapshot(sample)
+            packet.update(progress=progress, outcomes=outcomes, outstanding=outstanding, waitingForObservation=waiting)
         return packet
 
     def wait_for_change(self, cursor, seconds, kinds):
