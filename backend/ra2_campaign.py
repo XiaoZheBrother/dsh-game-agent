@@ -54,6 +54,7 @@ def options(argv=None, *, default_mode="campaign"):
     p.add_argument("--experience", type=Path, help="Existing game-only experience store")
     p.add_argument("--memory", type=Path)
     p.add_argument("--guide", action="store_true")
+    p.add_argument("--no-auto-camera", action="store_true", help="Keep camera control entirely manual")
     p.add_argument("--require-study", action="store_true",
                    help="Require a matching offline briefing before connecting. Does not grant web access.")
     p.add_argument("--model", help="This match only. Default: host game provider.")
@@ -624,7 +625,10 @@ def run_owned(args):
     eyes = PlayerEyes(
         rt, lambda: driver.optics.image(driver.page), root / "决策画面", trace, ocr=args.ocr
     )
-    focus = Follow(rt, driver.focus)
+    import ra2_crew
+    import ra2_framing
+    auto_camera = not getattr(args, "no_auto_camera", False)
+    focus = Follow(rt, driver.focus, projection=ra2_framing if auto_camera else None)
     handle = voice = advisor = planning_actor = campaign = None
     extras, crew = {}, None
     try:
@@ -653,9 +657,8 @@ def run_owned(args):
                 raise RuntimeError("Battle differs from saved conversation")
         if team_mode:
             import game_crew
-            import ra2_crew
 
-            roles = ra2_crew.roles(driver.actions, args.guide, timeline)
+            roles = ra2_crew.roles(driver.actions, args.guide, timeline, auto_camera=auto_camera)
             game_crew.validate_threads(
                 root,
                 crew_models,
@@ -843,6 +846,8 @@ def run_owned(args):
                 + "\n过往记录，不能当成本局现状\n"
                 + compact(memory)
             )
+        if auto_camera and not team_mode:
+            intro += ra2_crew.CAMERA
         if driver.player_ui:
             intro += ra2_selection.MANUAL
             tools.manual += ra2_selection.MANUAL
@@ -863,6 +868,8 @@ def run_owned(args):
                     name: sys.modules[name].__file__
                     for name in (
                         "game_realtime",
+                        "game_framing",
+                        "ra2_framing",
                         "game_loop",
                         "game_turn",
                         "game_narration",
@@ -905,6 +912,7 @@ def run_owned(args):
                     if advisor
                     else None
                 ),
+                "autoCamera": auto_camera,
                 "actions": sorted(driver.actions),
             },
         )

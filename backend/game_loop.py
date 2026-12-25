@@ -614,6 +614,8 @@ class Loop:
         }
         self.defer(self.log, "现场原话", data)
         self.said.append(data)
+        if data["scope"] == "scene" and data["whileVisible"] and hasattr(self.rt, "camera_cue"):
+            self.rt.camera_cue(sample, data["whileVisible"])
         if self.voice and hasattr(self.voice, "offer"):
             self.voice.offer(data, sample, jobs)
         elif self.voice:
@@ -759,11 +761,21 @@ class Loop:
         order = []
         wait = answer.get("wait") or {}
         queries = []
+
+        def manual_pan(step):
+            params = step.get("params") or {}
+            if step["method"] in ("look", "camera-follow") or params.get("action") == "camera":
+                return True
+            orders = params.get("orders") or []
+            return step["method"] == "batch" and any(
+                isinstance(o, dict) and o.get("action") == "camera" for o in orders
+            )
+
         if self.camera:
             if "follow" in answer:
                 self.follow_version += 1
                 self.camera.change(answer["follow"] or [])
-            elif any(x["method"] == "look" and not x.get("when") and not x.get("after") for x in steps):
+            elif any(manual_pan(x) and not x.get("when") and not x.get("after") for x in steps):
                 self.follow_version += 1
                 self.camera.change([])
         prior = None
@@ -785,7 +797,7 @@ class Loop:
                 item["after"] = prior
             key = f"{self.step}.{n}"
             job = self.rt.enqueue(key, item, sample, observed_cursor=self.observed_cursor, viewer=viewer)
-            if (method == "look" and self.camera and "follow" not in answer
+            if (self.camera and manual_pan(item) and "follow" not in answer
                     and (item.get("when") or item.get("after"))):
                 def release(version=self.follow_version):
                     # A newer follow request may arrive while the driver is writing.

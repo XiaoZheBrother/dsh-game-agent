@@ -8,6 +8,8 @@ import time
 import uuid
 from collections import deque
 
+from game_framing import Framing
+
 
 def new_reading(text, at, recent):
     """A number, negation or objective may differ by only one character."""
@@ -132,7 +134,14 @@ class PlayerEyes:
 class Follow:
     """The actor selects whom to follow. Camera commands share the single writer."""
 
-    def __init__(self, runtime, focus, threshold=5):
+    def __init__(self, runtime, focus, threshold=5, *, projection=None):
+        self.projection = projection
+        self.version = 0
+        self.hold = 0.0
+        self.group = self.processed = self.director = None
+        self.cue = None
+        if projection:
+            runtime.camera_cue = self.heard
         self.runtime, self.focus, self.threshold = runtime, focus, threshold
         self.ids = []
         self.last = None
@@ -144,13 +153,97 @@ class Follow:
 
     def change(self, ids):
         with self.lock:
+            self.version += 1
+            self.hold = self.runtime.clock() + 6.0
             self.ids = list(map(str, ids))
             self.last = None
-            with self.runtime.cv:
-                self.runtime.cancel([k for k in self.runtime.by_id if k.startswith("view/")])
+            jobs = list(self.runtime.pending) + [self.runtime.active]
+            self.runtime.cancel([j.key for j in jobs if j and j.key.startswith("view/")])
+
+    def heard(self, sample, ids):
+        # Immutable latest-only hint. No parsing the commentary for orders.
+        self.cue = (sample.session, sample.clock, tuple(ids))
+
+    def direct(self):
+        rt = self.runtime
+        with self.lock:
+            state, _ = rt.snapshot()
+            if (
+                not state
+                or self.ids
+                or state.world.get("terminal")
+                or rt.clock() < self.hold
+                or rt.clock() - state.clock > max(0.8, rt.interval * 3)
+            ):
+                return
+            version = self.version
+        # Projection and scoring must not hold the reader/decision lock.
+        key = state.session, version
+        if self.group != key:
+            self.group, self.director, self.processed = key, Framing(), None
+            self.previous_pan = None
+        if state.tick == self.processed:
+            return
+        self.processed = state.tick
+        scene = self.projection.scene(state.world)
+        if not scene:
+            return
+        cue = self.cue
+        ids = cue[2] if cue and cue[0] == state.session and 0 <= state.clock - cue[1] < 3 else ()
+        shot = self.director.choose(scene, state.clock, ids)
+        if not shot:
+            return
+        anchor = self.projection.anchor(shot.center)
+        if not anchor:
+            return
+        # The map edge can clamp a pan. Do not keep sending the same
+        # accepted destination if the actual viewport did not change.
+        if self.previous_pan:
+            old_anchor, old_center, previous = self.previous_pan
+            if (
+                old_anchor == anchor
+                and old_center == scene.center
+                and (previous.receipt or {}).get("status") in {"submitted", "confirmed"}
+            ):
+                return
+        with self.lock:
+            if (
+                self.version != version
+                or rt.end.is_set()
+                or rt.active
+                or rt.latest is not state
+                or any(j.key.startswith("view/") or not j.request.get("when") for j in rt.pending)
+            ):
+                return
+            self.count += 1
+            job = rt.enqueue(
+                f"view/auto/{self.run}/{self.count}",
+                {"method": "look", "params": {"cell": anchor}, "expiresMs": 250},
+                state,
+            )
+            self.previous_pan = anchor, scene.center, job
+            self.director.committed(state.clock)
+        rt.log(
+            "framing",
+            {
+                "at": state.at,
+                "tick": state.tick,
+                "key": job.key,
+                "reason": shot.reason,
+                "subject": shot.subject,
+                "center": scene.center,
+                "aim": shot.center,
+            },
+        )
 
     def _run(self):
-        while not self.runtime.end.wait(0.4):
+        while not self.runtime.end.wait(0.2 if self.projection and not self.ids else 0.4):
+            if self.projection and not self.ids:
+                try:
+                    self.direct()
+                except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                    self.runtime.log("vision", {"at": time.time(), "framingError": str(exc)[:120]})
+                continue
             with self.lock:
                 rt = self.runtime
                 state, _ = rt.snapshot()

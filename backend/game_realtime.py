@@ -147,6 +147,7 @@ class Runtime:
         self.events, self.pending = [], deque()
         self.by_id, self.threads = {}, []
         self.sequence = count(1)  # Serialize arming vs trigger even between identical snapshots.
+        self.last_control = 0
         self.samples = 0
         self.progress = Progress(driver)
         self.priority_after = 0
@@ -458,6 +459,14 @@ class Runtime:
         """An actor can withdraw unsubmitted work on events of its own choosing."""
         if job.withdrawn:
             return job.withdrawn
+        if job.key.startswith("view/auto/"):
+            with self.cv:
+                if self.last_control > job.registered or any(
+                    j.registered > job.registered and not j.request.get("when") for j in self.pending
+                ):
+                    return "camera yielded to a new order"
+                if self.latest.world.get("viewport") != job.origin.world.get("viewport"):
+                    return "camera has moved"
         if job.clearance:
             with self.cv:
                 if reason := job.clearance():
@@ -552,6 +561,8 @@ class Runtime:
                     job.selected = next(self.sequence)
                     if "branch" in req:
                         self.branch_winners[job.key.rpartition(".")[0], req["branch"]] = job.key
+                if not job.key.startswith("view/auto/"):
+                    self.last_control = job.selected
                 return job, self.latest
 
     def execute_one(self):
