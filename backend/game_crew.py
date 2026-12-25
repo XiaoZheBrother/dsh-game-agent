@@ -795,13 +795,14 @@ def assemble(
         if local_control:
             advisor.context += "\n" + game_cooperation.STRATEGY
     for name, role in roles.members.items():
+        study = getattr(tools, "study", None)
         loop = MemberLoop(
             board,
             role,
             rt,
             actors[name],
             root,
-            context + "\n" + role.prompt + (
+            context + (study.opening(name) if study else "") + "\n" + role.prompt + (
                 "\n" + CONTINUATION_TOOLS + "\n" + getattr(tools, "reaction_tools", "")
                 if role.controls else ""
             ),

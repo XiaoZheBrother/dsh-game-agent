@@ -15,6 +15,7 @@ import game_cooperation
 import game_dispatch
 import game_entry
 import game_response_review
+import game_study
 import ra2_campaign_memory
 import ra2_attention
 import ra2_selection
@@ -53,6 +54,8 @@ def options(argv=None, *, default_mode="campaign"):
     p.add_argument("--experience", type=Path, help="Existing game-only experience store")
     p.add_argument("--memory", type=Path)
     p.add_argument("--guide", action="store_true")
+    p.add_argument("--require-study", action="store_true",
+                   help="Require a matching offline briefing before connecting. Does not grant web access.")
     p.add_argument("--model", help="This match only. Default: host game provider.")
     p.add_argument(
         "--strategy-model",
@@ -103,6 +106,8 @@ def options(argv=None, *, default_mode="campaign"):
     args=p.parse_args(argv)
     if args.scenario_asset and args.mode != "campaign":
         p.error("scenario assets require campaign mode")
+    if args.require_study and args.mode != "campaign":
+        p.error("pre-match reading requires campaign mode")
     if args.local_advice_port is not None and not args.event_driven:
         p.error("local advice requires --event-driven")
     if args.local_delegation and args.local_advice_port is None:
@@ -204,6 +209,7 @@ class CampaignTools:
         self.campaign_memory = None
         self.local_book = None
         self.principles = None
+        self.study = None
         self.cooperation = None
         self.host = host
         self.channel = getattr(getattr(game,"adapter",None),"channel","1")
@@ -290,6 +296,8 @@ class CampaignTools:
 
     def query(self, name, params, sample):
         if name == "recall":
+            if params.get("topic") == "study":
+                return self.study.lookup(params) if self.study else {"available": False}
             if params.get("topic") == "campaign":
                 if not self.campaign_memory:
                     return {"available": False}
@@ -329,10 +337,12 @@ def main(args):
         return run_owned(args)
 
 
-def bind_roles(root, binding, player, planner, guide, crew=None):
+def bind_roles(root, binding, player, planner, guide, crew=None, *, reading=None):
     """Bind the model roles before opening either conversation, including legacy resumes."""
     route = root / "game-roles.json"
     roles = {"player": player, "planner": planner, "guideEnabled": guide}
+    if reading:
+        roles["study"] = reading
     if crew:
         roles["crew"] = crew
     elif (root / "crew-threads.json").exists():
@@ -400,6 +410,80 @@ def crew_routing(args):
     }
 
 
+def preflight_study(args, binding=None):
+    """Safe to call on a menu before a game exists. Never grant guide() or any game control."""
+    from viewer_learning import _canonical, _home
+
+    required = getattr(args, "require_study", False)
+    if getattr(args, "mode", "campaign") != "campaign":
+        if required:
+            raise ValueError("Campaign reading is not available for skirmishes")
+        return None
+    pin = args.output / game_study.PIN
+    saved = None
+    if binding:
+        roles = args.output / "game-roles.json"
+        receipt = args.output / "本地机制回执.json"
+        saved = json.loads(roles.read_text("utf8")).get("study") if roles.exists() else None
+        if receipt.exists() and json.loads(receipt.read_text("utf8")).get("study") != saved:
+            raise ValueError("Conflicting study bindings")
+        if not saved:
+            if required or pin.exists():
+                raise ValueError("Cannot introduce a guide during an existing match")
+            return None
+        if not pin.is_file():
+            raise ValueError("Missing pre-match study snapshot")
+    home = _home(getattr(args, "viewer_home", None))
+    database = home / "feiyu-runtime/character.sqlite3" if home else None
+    try:
+        study = game_study.prepare(database, _canonical("红警2", home) if home else "红警2",
+                                   args.brief, required=required or bool(saved))
+        if study:
+            roles = {"front", "base", "strategy", "intel"}
+            if any(not set(row["roles"]) <= roles for row in study.rows):
+                raise ValueError("Unknown RA2 role in reading")
+            active = {"front", "base", "intel"} if getattr(args, "crew", False) else {"solo"}
+            if getattr(args, "strategy_model", None):
+                active.add("strategy")
+            if not study.has_chapter(active):
+                raise ValueError("No mission reading for the active roles")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, sqlite3.Error) as exc:
+        if required or pin.exists():
+            raise
+        print("Offline study unavailable:", type(exc).__name__, file=sys.stderr)
+        return None
+    if binding:
+        if study.binding(getattr(args, "local_experience", False)) != saved:
+            raise ValueError("Study version or review permission differs from saved game")
+        game_study.pin(args.output, binding["session"], study, True)
+    return study
+
+
+def study_observations(_role, packet):
+    """Visible same-object facts, with no tactical inference or hidden units."""
+    now = packet.get("now") or {}
+    facts = {}
+    for group, size in (("mine", 7), ("inViewOthers", 6)):
+        for row in now.get(group) or ():
+            if not isinstance(row, (tuple, list)) or len(row) < size:
+                continue
+            uid, kind = row[:2]
+            if not isinstance(kind, str) or type(uid) not in (str, int) or uid in ("", "unknown"):
+                continue
+            if group == "mine":
+                if type(row[4]) not in (int, float):
+                    continue
+                item = {"relation":"own", "hp":row[4]}
+            else:
+                if row[3] in (None, "unknown", "") or row[2] is None:
+                    continue
+                item = {"relation":row[3], "owner":row[2]}
+            entries = facts.setdefault(kind, {})
+            if len(entries) < 12:
+                entries[str(uid)] = item
+    return facts
+
+
 def run_owned(args):
     from game_advisor import Advisor
 
@@ -414,9 +498,13 @@ def run_owned(args):
     from ra2_realtime import Ra2, is_projectile, snapshot
 
     root = args.output.resolve()
-    root.mkdir(exist_ok=True, parents=True)
     mode = getattr(args, "mode", "campaign")
     host = getattr(args, "host", None)
+    bindings = root / "model-binding.json"
+    binding = json.loads(bindings.read_text("utf8")) if bindings.exists() else None
+    study = preflight_study(args, binding)
+    reading = study.binding(getattr(args, "local_experience", False)) if study else None
+    root.mkdir(exist_ok=True, parents=True)
     game_entry.bind_mode(root, mode, channel=args.channel)
     if args.sample_ms < 1:
         raise ValueError("sample-ms must be positive")
@@ -442,8 +530,6 @@ def run_owned(args):
         raise RuntimeError("Completed game. Use a new folder for the next session.")
     journal = read_stream(root, "dispatch")
     check_journal(journal)
-    bindings = root / "model-binding.json"
-    binding = json.loads(bindings.read_text("utf8")) if bindings.exists() else None
     if not binding and (journal or (root / "Codex会话.json").exists() or (root / "turns.jsonl").exists()):
         raise RuntimeError("Missing original model/thread binding")
     from game_world import SpatialHistory
@@ -463,7 +549,7 @@ def run_owned(args):
             SimpleNamespace(session=binding["session"]), True,
             assets=getattr(args, "scenario_asset", None), coverage=timeline.coverage,
         )
-    bind_roles(root, binding, args.model, slow_model, args.guide, crew_models)
+    bind_roles(root, binding, args.model, slow_model, args.guide, crew_models, reading=reading)
     persona = args.persona.read_text("utf-8-sig")
     memory = json.loads(args.memory.read_text("utf-8-sig")) if args.memory else []
     history_path = root / "observations.jsonl.gz"
@@ -539,6 +625,8 @@ def run_owned(args):
                 trace("result", {"at": time.time(), "result": rt.result})
             return
         game_entry.bind_mode(root, mode, sample.session, channel=args.channel)
+        if mode == "campaign":
+            game_study.pin(root, sample.session, study, bool(binding))
         if (root / "model-binding.json").exists():
             binding = json.loads((root / "model-binding.json").read_text("utf8"))
             if binding["session"] != sample.session:
@@ -564,6 +652,7 @@ def run_owned(args):
             game_crew.tagged_log(trace, roles.members[roles.primary]) if team_mode else trace,
         )
         tools = CampaignTools(driver, store, args.guide, root, mode, host)
+        tools.study = study
         rt.on_observed = lambda job, after: trace.later(tools.record_observation, job, after)
         book = ViewerLearning("红警2", sample.session, folder=root, home=getattr(args,"viewer_home",None), resume=bool(binding))
         tools.viewer_book = book
@@ -587,15 +676,18 @@ def run_owned(args):
         cooperation = None
         if sidecar_config:
             sidecar_config[1].actions = set(driver.actions)
-        if sidecar_config and getattr(args, "local_experience", False):
+        use_local = sidecar_config and getattr(args, "local_experience", False)
+        if use_local:
             from game_local_memory import LocalBook
             if book.home:
                 shared_book = book.home / "feiyu-runtime" / "character.sqlite3"
+            # A reading alone never confers shared notebook write access.
             if team_mode and shared_book and shared_book.is_file():
                 import game_principles
                 try:
                     tools.principles = game_principles.Principles(
-                        shared_book, book.game, sample.session, game_principles.RTS, game_principles.situations
+                        shared_book, book.game, sample.session, game_principles.RTS, game_principles.situations,
+                        study=study, observe=study_observations,
                     )
                     campaign_intro += game_principles.BRIEF
                     trace("principles", dict(session=sample.session, status="pinned", versions=[
@@ -663,6 +755,7 @@ def run_owned(args):
             advice_context = (
                 persona + "\n本局任务信息\n" + args.brief + "\n过去的记录\n" + compact(memory)
                 + book.intro() + campaign_intro
+                + (study.opening("strategy") if study else "")
             )
             if cooperation:
                 advice_context += cooperation.benchmark
@@ -741,6 +834,8 @@ def run_owned(args):
             intro += "\n" + tools.reaction_tools
         tools.manual += "\n" + tools.reaction_tools
         intro += book.intro() + campaign_intro
+        if study and not team_mode:
+            intro += study.opening("solo")
         atomic(
             root / "本地机制回执.json",
             {
@@ -764,6 +859,7 @@ def run_owned(args):
                 "mode":mode,
                 "campaignHistory": len(campaign.old.items) if campaign else None,
                 "campaignBinding": campaign.binding if campaign else None,
+                "study": reading,
                 "channel": args.channel,
                 "observationMs": args.sample_ms,
                 "eventDriven": driven,

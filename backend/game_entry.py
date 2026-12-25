@@ -37,6 +37,7 @@ CORE = (
     "game_ballot_replay",
     "game_operations",
     "game_principles",
+    "game_study",
     "game_supply",
     "ra2_operations",
     "game_proposal",

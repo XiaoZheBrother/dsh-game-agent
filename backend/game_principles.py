@@ -194,15 +194,25 @@ def _has_change(before, after):
 class Principles:
     """Use the existing append-only notebook and pin each visible version for one session."""
 
-    def __init__(self, database, game, session, priors, project):
+    def __init__(self, database, game, session, priors, project, *, study=None, observe=None):
         self.game, self.session, self.project = game, session, project
+        self.study, self.observe = study, observe
+        if study and (study.game != game or not callable(observe)):
+            raise ValueError("Mismatched pre-match reading or missing observation adapter")
         self.store = GameExperience(database)
         self.lock = Lock()
         self.active, self.delivered, self.shown, self.observations = {}, {}, {}, {}
         self.reviewed_rows = {}
+        self.study_previous, self.looked_up = {}, {}
         specs = {"strategic-prior-" + p.key: p for p in priors}
-        if not game or not session or not specs or len(specs) != len(priors):
+        if not game or not session or not (specs or study) or len(specs) != len(priors):
             raise ValueError("missing or duplicate priors")
+        if study:
+            if any(p.key in study.active for p in priors):
+                raise ValueError("Overlapping manual and external notes")
+            self.active.update(study.active)
+        if not specs:
+            return
         slots = ",".join("?" for _ in specs)
         with closing(sqlite3.connect(database)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -246,6 +256,10 @@ class Principles:
         candidates = self.active.keys() if names is None else names
         rows = []
         for name in candidates:
+            # External sources have their own scoped lookup. Never dump them
+            # as firsthand experience in a general principles query.
+            if names is None and self.study and name in self.study.active:
+                continue
             if not (item := self.active.get(name)):
                 continue
             card = item["card"]
@@ -254,10 +268,45 @@ class Principles:
                     key=name,
                     source=item["source"],
                     verdict=item["verdict"],
+                    **({"kind":"external-reading","instruction":False}
+                       if self.study and name in self.study.active else {}),
                     **{k: card[k] for k in ("when", "claim", "expect", "priority")},
                 )
             )
         return sorted(rows, key=lambda x: (-x["priority"], x["key"]))
+
+    def note_reading(self, role, report):
+        """Only observations *after* an explicit lookup can support a review."""
+        if not self.study or not isinstance(report, dict) or report.get("origin") != "external-reading":
+            return
+        with self.lock:
+            self.looked_up.setdefault(role, set()).update(
+                r["key"] for r in report["items"] if r["key"] in self.study.active
+            )
+
+    def _observe_reading(self, role, frame, evidence):
+        # Pair the same public entity within the same role. The earliest role
+        # and the first object are not necessarily the ones with useful evidence.
+        for key, groups in evidence.items():
+            self.shown.setdefault(key, {})[role] = frame
+            for group, entities in groups.items():
+                if not isinstance(entities, dict):
+                    continue
+                last = self.study_previous.setdefault((role, key, group), {})
+                for uid, value in entities.items():
+                    if value is None or value == "unknown":
+                        continue
+                    previous = last.get(uid)
+                    if previous and previous["frame"] >= frame:
+                        continue
+                    item = {"frame": frame, "role": role, "facts": {group: {uid: deepcopy(value)}}}
+                    pair = self.observations.get(key)
+                    if (previous and _has_change(previous["facts"], item["facts"])
+                            and (not pair or pair[-1]["frame"] < frame)):
+                        self.observations[key] = [previous, item]
+                    last[uid] = item
+                    if len(last) > 32:
+                        del last[next(iter(last))]
 
     def attach(self, role, sample, packet):
         if self.session != sample.session or sample.world.get("terminal"):
@@ -265,6 +314,9 @@ class Principles:
         # No DB lookups, game commands or model calls in the observation path.
         try:
             names, facts = self.project(role, packet)
+            observed = self.observe(role, packet) if self.study and role != "speaker" else {}
+            if observed:
+                json.dumps(observed, allow_nan=False)
             if names is not None:
                 names = set(names)
                 if not isinstance(facts, dict):
@@ -274,11 +326,16 @@ class Principles:
         except (KeyError, TypeError, AttributeError, ValueError, IndexError, OverflowError, RuntimeError):
             packet["principlesUnavailable"] = True
             return
-        if names is None:
+        if names is None and not observed:
             return
         with self.lock:
             last, shown = self.delivered.get(role, (-1, set()))
             if sample.tick < last:
+                return
+            if observed:
+                self._observe_reading(role, sample.tick,
+                    self.study.evidence(role, observed, self.looked_up.get(role, ())))
+            if names is None:
                 return
             selected = {}
             for row in self.read(names):
@@ -293,7 +350,7 @@ class Principles:
             for name in selected:
                 self.shown.setdefault(name, {})[role] = sample.tick
             for name, roles in self.shown.items():
-                if role not in roles or not facts.get(name):
+                if role not in roles or not facts.get(name) or (self.study and name in self.study.active):
                     continue
                 samples = self.observations.setdefault(name, [])
                 item = dict(frame=sample.tick, role=role, facts=deepcopy(facts[name]))
@@ -323,7 +380,9 @@ class Principles:
             "\n以下是本局出现过的参考经验和同局观察。仅当证据相关时可选填 principleReviews 数组。"
             "每项 key、frames（该条前后两个帧号）、reason（能核对的依据）、verdict（keep/revise/retire）。"
             "revise 另填 when、claim、expect，可改 priority（0到100）。保留、修改或停用都由你判断。"
-            "时间先后、指令提交、胜败不能证明原因，不确定可不评。\n"
+            "时间先后、指令提交、胜败不能证明原因，不确定可不评。"
+            + ("external-reading 是外部资料，只有观测能直接核实时才评价；保留也不能当作亲历事实。" if self.study else "")
+            + "\n"
             + json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
         )
 
@@ -365,6 +424,11 @@ class Principles:
             card = deepcopy(current["card"])
             if verdict == "revise":
                 if not all(_line(proposal.get(k)) for k in ("claim", "when", "expect")):
+                    continue
+                if self.study and key in self.study.active and not all(
+                    len(proposal[k].strip()) <= 160 and proposal[k].strip().isprintable()
+                    for k in ("claim", "when", "expect")
+                ):
                     continue
                 priority = proposal.get("priority", card["priority"])
                 if type(priority) is not int or not 0 <= priority <= 100:

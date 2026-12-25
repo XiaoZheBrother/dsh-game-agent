@@ -126,6 +126,25 @@ for row in replay(captures(log_path), chooser.choose_authorized, labels=labels):
 
 其他游戏可用自己的适配器提供 `operation_facts`、动作展示与权限检查，再给 `game_principles.Principles` 传入相应领域的经验条目和条件函数。任务授权、经验修订和离线核对都不依赖特定单位或关卡。
 
+### 战役开始前读资料
+
+把公开攻略先整理成带来源的条件判断。可并列保留互相冲突的方案，注明适用场景和可验证的结果。不要把攻略中的地图信息写成实时观察。游戏控制器不会自动浏览网页或把建议转成命令。
+
+1. 在游戏外准备 UTF-8 JSON。顶层包含游戏名 `game`、资料版 `edition`、核对日期 `checked`、来源表 `sources`、共用机制 `common` 和关卡数组 `stages`。来源是短键对应的 `title` 和 HTTPS `url`。
+2. 每关填 `id`、`title`、`match`、引用共用机制的键列表 `use` 和本关条目 `cards`。用 `game_study.anchor(完整简报, 允许的标题列表)` 计算 `match`。简报只容忍排版差异。多语言和改版地图需要单独核对。沿用相同简报的不同地图无法仅凭简报区分。
+3. 每条填 `key`、`when`、`claim`、`expect`、`priority`（0–100）、`sources`（来源键列表）、`roles`（本适配器支持 `front`、`base`、`intel`、`strategy`）和 `watch`（可观察对象类型列表）。`watch` 留空时只供查阅，不自动收集复核依据。完整样例见 `backend/test_game_study.py` 的 `pack()`。
+4. 在已初始化的经验本旁先预检。确认内容后追加一次，重复导入不会覆盖旧结论，也不会重新启用已停用的版本。导入有冲突时整包回滚。
+
+```powershell
+python backend/game_study.py --database $book --import-pack $pack
+python backend/game_study.py --database $book --import-pack $pack --write
+python backend/game_study.py --database $book --game 红警2 --brief $brief
+```
+
+`$book` 指向当前档案的 `feiyu-runtime/character.sqlite3`。控制器按 `--viewer-home` 所选档案自动读取，在新战役入口加 `--require-study` 可要求匹配成功再连接。未指定时缺资料可继续。`--guide` 控制的是另一项临场联网权限。遭遇战不加载战役资料。
+
+开局每个分工最多读取六条相关要点，前线和基地可通过 `recall(topic="study",query="关键词",page=1)` 查原始来源与验证办法。解说开场不预读。续局核对 `战前资料.json`、绑定摘要和复核权限。仅已开启 `--local-experience` 的协作局可在原生结算后用 `principleReviews` 提交复核，需要同一角色看见同一对象的前后变化。不同对象、离开视野、收到指令或仅仅通关均不能证明打法有效。
+
 ## 控制台、战役和遭遇战
 
 源码中的 `backend/ra2_campaign.py` 可独立控制**已连接的一局**。使用配置好的 Codex CLI、实战目录和真实游戏简报，不与直播控制台同时占用同一频道。下例使用本地配套插件，已连接的频道为 `trial`。运行前将路径及简报换成自己的。

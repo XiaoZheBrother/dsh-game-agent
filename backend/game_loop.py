@@ -422,7 +422,8 @@ class Loop:
         if campaign := getattr(self.tools, "campaign_memory", None):
             campaign.attach(packet.get("role","front"),sample,packet)
         if principles := getattr(self.tools, "principles", None):
-            principles.attach(packet.get("role", "front"), sample, packet)
+            principles.attach(packet.get("role", "solo") if getattr(principles, "study", None)
+                              else packet.get("role", "front"), sample, packet)
         if self.advisor:
             # The advisory thread must see a self-contained snapshot even if
             # a sidebar or other fact was omitted from the incremental update.
@@ -869,6 +870,10 @@ class Loop:
                 )
             else:
                 report = self.tools.query(tool, params, self.rt.latest)
+                if tool == "recall" and params.get("topic") == "study":
+                    tracker = getattr(getattr(self.tools, "principles", None), "note_reading", None)
+                    if tracker:
+                        tracker(getattr(getattr(self, "role", None), "name", "solo"), report)
             item = {"tool": tool, "request": params, "answer": report}
             self.log("queries", dict(at=time.time(), step=self.step, **item))
             self.extras.append(item)
