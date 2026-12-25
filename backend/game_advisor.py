@@ -12,6 +12,7 @@ import math
 import threading
 import time
 import game_supply
+import game_sites
 import game_tempo
 from collections import deque
 
@@ -30,6 +31,12 @@ def _coalesce(previous, current):
     if not previous or not current:
         return previous or current
     items = {row["event"]: row for s in (previous, current) for row in s.get("concerns", ())}
+    review = current.get("reconsider") or previous.get("reconsider")
+    if review:
+        signal = previous if set(current) == {"reconsider"} else current
+        if "requestId" in previous and "requestId" not in current:
+            signal = previous
+        current = dict(signal, reconsider=review)
     if not items:
         return current
     # An observer-only update cannot replace a latched reviewOn signal
@@ -46,15 +53,11 @@ def parse_advice(text, watch=None, *, course=False):
     extended = {"contingencies", "reviewOn"} if watch else set()
     if getattr(watch, "supply", None):
         extended.update(("follow", "dismiss"))
-    stage = {"milestone", "trackTypes"} if course else set()
+    stage = {"milestone", "trackTypes", "objective"} if course else set()
     if not isinstance(result, dict) or result.keys() - extended - stage - {"goal", "basis", "watch", "answer", "sources"}:
         raise ValueError("Unexpected field in planning report")
     if course:
-        kinds = result.get("trackTypes", [])
-        if (not isinstance(kinds, list) or len(kinds) > 24
-                or any(not isinstance(k, str) or not 1 <= len(k) <= 48 for k in kinds)
-                or not isinstance(result.get("milestone", ""), str)):
-            raise ValueError("Invalid observation focus")
+        game_sites.validate_focus(result)
     if watch:
         if getattr(watch, "supply", None):
             game_supply.validate(result)
@@ -131,6 +134,7 @@ class Advisor:
         self.replies = {}
         self.epoch = 0
         self.last_scheduled = -math.inf
+        self.reviewed_site = 0
         self.strategy_due = None
         self.watch = self.recheck = None
         self.last_proposals = {}
@@ -158,6 +162,11 @@ class Advisor:
             self.latest = (sample, step, state, tuple(images))
             if supplement:
                 return
+            check = (state.get("mission") or {}).get("reconsider")
+            if (check and check["sequence"] > self.reviewed_site and check["frame"] <= sample.tick
+                    and getattr(self, "campaign_memory", None)):
+                self.reviewed_site = check["sequence"]
+                signal = _coalesce(signal, {"reconsider": check})
             if signal:
                 self.recheck = _coalesce(self.recheck, signal)
             if signal and not any(item[0] == "strategy" for item in self.pending):

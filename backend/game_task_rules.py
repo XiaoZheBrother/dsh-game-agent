@@ -137,6 +137,42 @@ def execution_limit(policy, driver, sample):
     return None
 
 
+def validate_phases(spec, driver):
+    """Optional owner-defined branches of one continuing task. No default branch."""
+    scope, when, phases = spec.get("scope"), spec.get("when"), spec["phases"]
+    if (not isinstance(scope, dict) or not isinstance(scope.get("actions"), list)
+            or not isinstance(when, dict) or when.get("event") != "opportunity"
+            or not isinstance(phases, list) or not phases):
+        raise ValueError("phases require an opportunity task with explicit scope.actions")
+    names = set()
+    for branch in phases:
+        if (not isinstance(branch, dict) or branch.keys() - {"name", "test", "actions", "intent"}
+                or not isinstance(branch.get("name"), str) or not branch["name"].strip()
+                or branch["name"] in names or not isinstance(branch.get("intent", ""), str)):
+            raise ValueError("each phase needs a unique name, test and actions, optionally intent")
+        names.add(branch["name"])
+        game_conditions.validate_rule({"test": branch.get("test")}, driver)
+        actions = branch.get("actions")
+        if (not isinstance(actions, list)
+                or not all(isinstance(k, str) and k in scope["actions"] for k in actions)
+                or len(set(actions)) != len(actions)):
+            raise ValueError("phase actions must be a distinct subset of scope.actions")
+
+
+def current_phase(spec, driver, sample):
+    """An overlap, unknown or gap never grants authority. Keep the original scope intact."""
+    if "phases" not in spec:
+        return None
+    facts, active = driver.facts(sample), None
+    for branch in spec["phases"]:
+        match = game_conditions.level(branch["test"], facts)
+        if match is None or (match and active):
+            return None
+        if match:
+            active = branch
+    return active
+
+
 def task(raw, driver, events):
     if not isinstance(raw, dict) or not isinstance(raw.get("intent"), str) or not raw["intent"].strip():
         raise ValueError("task needs its own intent")
@@ -144,6 +180,8 @@ def task(raw, driver, events):
         raise ValueError("choose one execution mode for a task")
     if "autonomy" in raw:
         validate_autonomy(raw, driver)
+    if "phases" in raw:
+        validate_phases(raw, driver)
     if "until" in raw:
         validate_end(raw["until"], driver, events)
     if raw.keys() & {"expect", "checkMs"}:
@@ -156,7 +194,8 @@ def task(raw, driver, events):
         or not raw["trialOf"].startswith("response-note-")
     ):
         raise ValueError("trialOf requires an existing response note and an observable expectation")
-    normalized = {k: v for k, v in raw.items() if k not in ("until", "checkMs", "expect", "do", "trialOf", "autonomy")}
+    normalized = {k: v for k, v in raw.items()
+                  if k not in ("until", "checkMs", "expect", "do", "trialOf", "autonomy", "phases")}
     if "do" in raw:
         normalized["options"] = [raw["do"]]
     return normalized

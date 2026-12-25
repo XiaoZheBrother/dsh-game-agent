@@ -460,9 +460,12 @@ class Loop:
             return
         last = getattr(self, "mission_before", {})
         brief = dict(data)
-        for field in ("stage", "unresolved", "offscreen", "totals", "last", "change"):
+        for field in ("stage", "unresolved", "offscreen", "totals", "last", "change",
+                      "sites", "objective", "objectiveObserved", "reconsider"):
             if field in data and last.get(field) == data[field]:
                 brief.pop(field)
+            elif field in ("sites", "objective", "objectiveObserved", "reconsider") and field in last and field not in data:
+                brief[field] = [] if field == "sites" else None
         if "resources" in data:
             now, old = data["resources"], last.get("resources", {})
             # now.cash and now.production already carry cash and current queues.

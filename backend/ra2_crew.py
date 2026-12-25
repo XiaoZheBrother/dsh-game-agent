@@ -1,6 +1,7 @@
 """Red Alert's capability partition. No mission, production or targeting policy."""
 
 from game_crew import Role, Roles
+import ra2_interactions
 from ra2_travel import TRAVEL_TOOLS
 
 BASE = frozenset({"produce", "place", "cancel", "repair", "sell", "suspend"})
@@ -27,7 +28,7 @@ def action_owner(params):
     action = params.get("action")
     if action in BASE:
         return "base"
-    if action in FIELD:
+    if action in FIELD or action in ra2_interactions.CLICKS:
         # The native self-click is also how set-primary is represented.
         keys = [params.get("unit"), *(params.get("units") or ())]
         if (
@@ -104,6 +105,7 @@ CAMERA = "\n自动导播会空闲时跟进交火。look 或 act(camera) 可手�
 def roles(actions, guide, timeline=None, *, auto_camera=False):
     shared = CONTROL + (" guide(question) 可让后台查公开游戏攻略。" if guide else "")
     field = FRONT.replace("{actions}", ", ".join(sorted(actions & FIELD))) + TRAVEL_TOOLS
+    field += ra2_interactions.tools(actions)
     if auto_camera:
         field += CAMERA
     base = BASE_ROLE.format(actions=", ".join(sorted(actions & BASE)))

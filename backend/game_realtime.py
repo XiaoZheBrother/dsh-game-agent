@@ -121,7 +121,16 @@ class Work:
     ready_tick: int | None = None
     release_follow: Callable[[], None] | None = None
     clearance: Callable[[], str | None] | None = None
+    observation_guard: Callable[[Sample], str | None] | None = None
     yield_to: str | None = None
+
+    def invalidated_by(self, sample):
+        """A read can veto a pending click. It cannot create, rewrite or renew one."""
+        if self.observation_guard:
+            try:
+                return self.observation_guard(sample)
+            except Exception:
+                return "interaction evidence unavailable"
 
     @property
     def last_known_tick(self):
@@ -142,6 +151,10 @@ class Runtime:
 
     def __init__(self, driver, log, interval=0.3, clock=monotonic):
         self.driver, self.log, self.interval, self.clock = driver, log, interval, clock
+        # Lifecycle hooks must be explicitly implemented by the adapter.
+        # Proxies can fabricate arbitrary operation names via __getattr__.
+        self.guard_for = (driver.observation_guard
+                          if callable(getattr(type(driver), "observation_guard", None)) else None)
         self.cv, self.end = Condition(), Event()
         self.latest = self.result = self.fault = self.active = None
         self.events, self.pending = [], deque()
@@ -184,6 +197,13 @@ class Runtime:
             self.cv.notify_all()
             return obj
 
+    def _check_pending(self, sample):
+        # A different operation's native read may be the only observation
+        # of a control break. Never revive that click if a later frame agrees.
+        for job in self.pending:
+            if job.observation_guard and not job.withdrawn and sample.tick >= job.origin.tick:
+                job.withdrawn = job.invalidated_by(sample)
+
     def publish(self, sample):
         with self.cv:
             old = self.latest
@@ -198,6 +218,10 @@ class Runtime:
             self.latest = sample
             # A native helper may already be between Python's final
             # preflight and send. Signal loss before any observer/disk I/O.
+            if self.active and self.active.observation_guard and not self.active.withdrawn:
+                if invalid := self.active.invalidated_by(sample):
+                    self._withdraw_active(invalid)
+            self._check_pending(sample)
             if self.active and self.active.clearance and not self.active.withdrawn:
                 try:
                     invalid = "match-end" if sample.world.get("terminal") else self.active.clearance()
@@ -313,6 +337,9 @@ class Runtime:
             job.registered = next(self.sequence)
             job.plan = game_dispatch.describe(self.driver, request, origin)
             job.clearance = clearance
+            if self.guard_for:
+                job.observation_guard = self.guard_for(request, origin)
+                job.withdrawn = job.invalidated_by(self.latest)
             job.observed_cursor = observed_cursor
             job.viewer = viewer
             # An earlier, already identified job is the only valid parent.
@@ -320,7 +347,7 @@ class Runtime:
             # a cycle merely because the writer had not yet run.
             parent = request.get("after")
             job.missing_parent = bool(parent and parent not in self.by_id)
-            if self.delegation and not clearance:
+            if self.delegation and not clearance and not job.withdrawn:
                 # A known stale answer cannot invalidate the next authorized
                 # intervention while awaiting its own not-sent receipt.
                 job.withdrawn = self._stale_after_reaction(job)
@@ -610,17 +637,23 @@ class Runtime:
             # A direct order can see a roster break while the first grant
             # is still being prepared. Record that edge even with no leases.
             auto_pan = job.key.startswith("view/auto/")
-            if self.delegation or auto_pan:
+            if self.delegation or auto_pan or self.guard_for:
                 def check_sample(current):
                     with self.cv:
                         if self.end.is_set() or self.active is not job or current.session != job.origin.session:
                             return "inactive operation"
+                        self._check_pending(current)
+                        if "delegated" in request and not job.clearance:
+                            return "missing delegation review"
                         # A read can contain a real termination edge even
                         # after the sampler advanced or a direct order won.
                         superseded = current.tick < self.latest.tick
                         end = None
                         if self.delegation:
                             end = self.delegation.preflight(job, latest if superseded else self.latest, current)
+                        if job.observation_guard:
+                            return (end or job.withdrawn or job.invalidated_by(current)
+                                    or ("preflight observation superseded" if superseded else self.interruption(job)))
                         if auto_pan:
                             # This check is scoped by the internal job ID. It must
                             # never turn a manual camera command into an auto-pan.

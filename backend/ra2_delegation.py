@@ -388,14 +388,25 @@ class Field:
             except (ValueError, TypeError, KeyError):
                 continue
 
+    @staticmethod
+    def phase_scope(binding, phase):
+        """Projection only. Never mutate the parent grant or relax an escort restriction."""
+        scope, bound = binding
+        actions = [a for a in scope["actions"] if a in phase["actions"]]
+        return dict(scope, actions=actions, _phase=phase["name"]), bound
+
     @classmethod
     def _visible(cls, binding, sample):
         scope, bound = binding
+        if not scope["actions"]:
+            return None
         if "_intake" in scope and not scope["_intake"].continuing:
             return cls._arrivals(scope, bound, sample)
         if link := scope.get("_escort"):
             state, _, positions, _ = cls._measure(scope, sample)
             actions = link.actions(scope["actions"], state)
+            if "_phase" in scope:
+                actions = [a for a in actions if a in scope["actions"]]
             if link.rally:
                 if state == "apart":
                     points = list({(v["x"], v["y"]): v for v in positions.values()}.values())
@@ -434,6 +445,10 @@ class Field:
         if not scope:
             return {}
         result = ra2_mission.choices(scope, sample.world)
+        if "_phase" in scope and "_journey" not in scope and (ready := cls.event_members(binding, sample)):
+            # A phase explicitly permits a local decision even without a target.
+            # The monitor deduplicates unchanged actors, not individual frames.
+            result["@phase"] = ready
         if "_intake" in scope and not scope["_intake"].continuing:
             result["@arrival"] = tuple(scope["units"])
         if scope.get("_apart"):

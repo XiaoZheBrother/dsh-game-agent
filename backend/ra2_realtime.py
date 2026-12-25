@@ -16,6 +16,7 @@ from pathlib import Path
 import game_conditions
 import ra2_attention
 import ra2_delegation
+import ra2_interactions
 import ra2_mission
 import ra2_selection
 import ra2_travel
@@ -375,8 +376,15 @@ def sanitize(method, params, actions):
             series = p.get(key)
             if not isinstance(series, list) or not 1 <= len(series) <= 32:
                 raise ValueError("native batch expects 1..32 orders")
+            if any(isinstance(op, dict) and op.get("action") in ra2_interactions.CLICKS for op in series):
+                raise ValueError("use a separate act step for each reviewed interaction")
             p[key] = [sanitize("act", entry, actions) for entry in series]
+    if method in ("act", "order-group") and p.get("action") in ("move", "attack-move") and "target" in p:
+        raise ValueError("move requires cell, not target. For an object choose an explicit interaction."
+                         + ra2_interactions.tools(actions))
     can_map_click = p.get("action") == "capture" and "attack" in actions
+    if method == "act" and p.get("action") in ra2_interactions.CLICKS:
+        can_map_click = ra2_interactions.CLICKS[p["action"]] in actions
     if method in ("act", "order-group") and (
         p.get("action") in ("exit-battle", None) or (p.get("action") not in actions and not can_map_click)
     ):
@@ -694,6 +702,24 @@ class Ra2:
     def execute(self, request, origin, latest):
         return self.execute_until(request, origin, latest, None)
 
+    def observation_guard(self, request, origin):
+        """Bind a typed, context-sensitive interaction for its entire queue/write lifetime."""
+        params = request.get("params")
+        if (request.get("method") != "act" or not isinstance(params, dict)
+                or not isinstance(params.get("action"), str) or params["action"] not in ra2_interactions.CLICKS):
+            return None
+
+        def guard(sample):
+            if sample.session != origin.session or sample.world.get("terminal"):
+                return "interaction session ended"
+            try:
+                order = sanitize("act", params, self.actions)
+                ra2_interactions.context_click(order, origin.world, sample.world, self.actions)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                return str(exc)[:160] or "interaction changed"
+
+        return guard
+
     def execute_until(self, request, origin, latest, remaining_ms):
         def same_player(view):
             # A native viewport can never be replaced by spectator data,
@@ -714,6 +740,7 @@ class Ra2:
         focus = None
         focusing = False
         interactions = []
+        contextual = None
         try:
             method = request["method"]
             if method not in {
@@ -755,6 +782,13 @@ class Ra2:
                 raise ValueError("incoming member focus needs an active delegated ballot")
             ra2_delegation.preflight(request, v, locating=locate_new)
             ra2_attention.check_members(request, v)
+            if method == "act" and p.get("action") in ra2_interactions.CLICKS:
+                if "delegated" in request or "membersFrom" in request:
+                    raise ValueError("interactions require the actor's own explicit unit selection")
+                contextual = p
+                ra2_interactions.context_click(contextual, origin.world, latest.world, self.actions)
+                method, p = "order-group", ra2_interactions.context_click(contextual, origin.world, v, self.actions)
+                interactions.append(dict(contextual, requestedOrder=1))
             if locate_new and (uid := p["units"][0]) not in visible:
                 position = ra2_mission._position(own[uid]["cell"])
                 focusing = True
@@ -961,6 +995,8 @@ class Ra2:
                     return False
                 ra2_delegation.preflight(request, view)
                 ra2_attention.check_members(request,view)
+                if contextual and ra2_interactions.context_click(contextual, v, view, self.actions) != p:
+                    return False
                 if request["method"] == "garrison":
                     # The native command is an attack. Revalidate the neutral
                     # building and the actual roster again at the final read.
@@ -975,7 +1011,7 @@ class Ra2:
             if method == "player-order":
                 result = self._write(origin.session, method, p, remaining_ms, review=review)
             elif method == "order-group" and (
-                "delegated" in request or "membersFrom" in request or request["method"]=="garrison"
+                contextual or "delegated" in request or "membersFrom" in request or request["method"]=="garrison"
             ):
                 # Both fixed and scoped grants may expire on the native client's
                 # last observation, between two ticks of our independent sampler.

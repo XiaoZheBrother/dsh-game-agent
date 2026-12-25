@@ -308,6 +308,7 @@ class MemberLoop(Loop):
         self.withdrawal_step = None
         self.shown_advice = set()
         self.last_proposals = {}
+        self.delivered = game_attention.DeliveredFacts()
         self.last_team_feedback = None
         self.offered_team_feedback = None
 
@@ -359,6 +360,7 @@ class MemberLoop(Loop):
         self.step = self.board.allocate(self.role.name, sample)
         self.shown_advice.clear()
         self.last_proposals.clear()
+        self.delivered = game_attention.DeliveredFacts()
         if self.slot:
             self.log("admission", dict(self.slot, step=self.step, frame=sample.tick))
             self.slot = None
@@ -396,6 +398,8 @@ class MemberLoop(Loop):
             if self.role.name == self.board.roles.primary and self.rt.strategy_watch:
                 packet["observedThrough"] = self.observed_cursor
             if self.role.controls and self.board.sidecar:
+                if known := getattr(self.tools, "delivered_contacts", None):
+                    self.delivered.replace(known(sample, packet.get("now", {})))
                 detail = self._attention(sample)
                 if detail:
                     packet["localAttention"] = detail
@@ -462,8 +466,22 @@ class MemberLoop(Loop):
             # Merge only the interruption, keeping the latest view attachable
             # to a real observation and retaining all proposals in the journal.
             subject = idea.get("subject")
+            contact = None
+            if subject is not None and idea.get("signal") == "contact" and idea.get("action") == "inspect":
+                contact_key = getattr(self.tools, "contact_key", None)
+                key = str(subject)
+                if contact_key:
+                    contact = contact_key(sample, {"kind": "contact", "ids": [key]}).get(key)
+                if standalone and self.delivered.redundant(idea, contact):
+                    if idea["id"] not in self.delivered.deferred:
+                        self.delivered.deferred.add(idea["id"])
+                        self.defer(self.log, "attention-merged", dict(step=self.step, at=time.time(),
+                                   frame=sample.tick, opinion=idea["id"], reason="already-in-view"))
+                    continue
             if subject is not None and idea.get("action"):
                 proposal = interruption_content(idea)
+                if contact is not None:
+                    proposal["contactFact"] = contact
                 if standalone and self.last_proposals.get(str(subject)) == proposal:
                     continue
                 self.last_proposals[str(subject)] = proposal

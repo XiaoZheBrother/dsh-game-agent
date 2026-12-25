@@ -10,6 +10,7 @@ from threading import RLock
 
 from game_campaign_evidence import xy
 from game_mission_course import MissionCourse
+from game_sites import SiteHistory
 
 
 def _tile(point, size):
@@ -51,6 +52,7 @@ class SearchJournal:
         self.pending = {}
         self.visible = set()
         self.course = MissionCourse()
+        self.sites = SiteHistory()
 
     @property
     def later(self):
@@ -81,6 +83,7 @@ class SearchJournal:
     def consume(self, row):
         with self.coverage.lock:
             self.course.dispatch(row)
+            self.sites.dispatch(row)
             key = row["key"]
             if row["status"] == "queued":
                 request = row.get("request") or {}
@@ -119,7 +122,7 @@ class SearchJournal:
                 if len(self.pending) > 16:
                     self.pending.pop(next(iter(self.pending)))
 
-    def sample(self, tick, positions, on_screen, contacts, owned, owners):
+    def sample(self, tick, positions, on_screen, contacts, owned, owners, sites=()):
         now = {uid: [name, side, *point, tick] for uid, name, _, side, point in contacts}
         identity = {uid: (name, kind, side, owners.get(uid))
                     for uid, name, kind, side, _ in contacts}
@@ -140,6 +143,7 @@ class SearchJournal:
         roster = {uid: row["type"] for uid, row in owned.items()
                   if row.get("type") and not (self.transient and self.transient(row))}
         self.course.observe(tick, now, changed, positions, roster)
+        self.sites.observe(tick, sites, positions, roster, on_screen)
         for ref, item in list(self.pending.items()):
             uid = ref[0]
             if uid not in self.last or (uid in now and uid not in self.visible):
@@ -175,7 +179,7 @@ class Coverage:
         self.moves = self.repeats = 0
         self.last_new = None
 
-    def update(self, session, tick, positions, on_screen, contacts, *, owned=None, owners=None):
+    def update(self, session, tick, positions, on_screen, contacts, *, owned=None, owners=None, sites=()):
         with self.lock:
             if self.session not in (None, session) or tick < self.tick:
                 raise ValueError("Late or foreign coverage sample")
@@ -185,7 +189,7 @@ class Coverage:
                 contacts = list(contacts)
                 self.search.sample(tick, positions, on_screen, contacts,
                                    owned if owned is not None else dict.fromkeys(positions, {}),
-                                   owners or {})
+                                   owners or {}, sites)
                 positions = positions.items()
             new, origins = {}, {}
             for uid, point in positions:

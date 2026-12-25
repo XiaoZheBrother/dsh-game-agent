@@ -19,6 +19,7 @@ import game_study
 import game_updates
 import math
 import ra2_campaign_memory
+import ra2_interactions
 import ra2_attention
 import ra2_selection
 from game_narration import DEFAULT_SCENE_MS
@@ -190,6 +191,17 @@ class CampaignTools:
             return {}
         return {u: tuple(seen[u].get(k) for k in ("kind","owner","relation","type","cell","health"))
                 for u in ids}
+
+    @staticmethod
+    def delivered_contacts(sample, now):
+        rows = {str(r[0]): r for r in now.get("inViewOthers", ())
+                if isinstance(r, (list, tuple)) and len(r) >= 6}
+        if not rows:
+            return {}
+        keys = CampaignTools.contact_key(sample, {"ids": list(rows)})
+        return {uid: key for uid, key in keys.items()
+                if tuple(rows[uid][1:6]) == (key[3], key[1], key[2], key[4].get("x"), key[4].get("y"))}
+
     fact_help = """
 本游戏 test 路径可读 ["cash"]、["frame"]、["mine","对象ID","属性"]、["seen","对象ID","属性"]。mine 属性有 id、health、visible(布尔)、mission、type、x、y；seen 对应 inViewOthers，有 id、type、owner、relation、x、y。count 集合为 mine 或 seen，where 中 id 为字符串。事件按可观察到的事实，不推断阵营；离开视野不代表死亡。"""
     reaction_tools = game_dispatch.TOOLS + "\n" + game_conditions.TOOLS + fact_help
@@ -237,6 +249,7 @@ class CampaignTools:
         if mode=="skirmish":
             self.manual = self.manual.replace("《红色警戒2》战役","《红色警戒2》遭遇战")
         self.manual += "\ncapabilities " + compact(sorted(game.actions))
+        self.manual += ra2_interactions.tools(game.actions)
 
     @staticmethod
     def visibility(sample):
@@ -626,6 +639,8 @@ def run_owned(args):
     damaged = []
     if binding and history_path.exists():
         receipts_until = search.replay(journal) if search else None
+        if restored and receipts_until:
+            receipts_until = restored.replay_plans(root, receipts_until)
 
         def boundary(_part):
             timeline.owned.clear()

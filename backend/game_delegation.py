@@ -62,6 +62,8 @@ class Permit:
     via: str = "qwen"
     lesson_source: str | None = None
     monitor: game_mandate.Monitor | None = None
+    phase: dict | None = None
+    phase_frame: int = -1
 
     @property
     def name(self):
@@ -176,7 +178,7 @@ class Delegation:
         self.history.append(
             {k: row[k] for k in ("id", "grantStep", "via", "status", "frame", "key", "choice",
                                   "reason", "suggestion", "sourceFrame", "question", "removed", "members",
-                                  "cohesion", "positions") if k in row}
+                                  "cohesion", "positions", "activePhase", "atFrame") if k in row}
         )
         if notice and not self.rt.end.is_set():
             self.rt.emit("local-return", to=p.owner, grant=p.name, tick=self.rt.latest.tick, status=status)
@@ -220,6 +222,17 @@ class Delegation:
             prior = {}
             for p in self.active.values():
                 if intake := self._intake(p):
+                    if "phases" in p.spec:
+                        # A first sighting while the owner has closed intake
+                        # cannot acquire rights from a subsequent open sampler.
+                        phase = game_task_rules.current_phase(p.spec, self.rt.driver, sample)
+                        gate = p.spec["when"].get("test")
+                        if (not phase or not phase["actions"] or
+                                gate and not game_conditions.matches(gate, self.rt.driver.facts(sample))):
+                            for uid in ids:
+                                seen = intake.admitted.get(uid) or self.registry.unconfirmed.get(uid)
+                                if seen and sample.tick <= seen.tick:
+                                    intake.excluded_at_birth.add(uid)
                     pending = self.adapter.member_handles(p.bindings[0])
                     lost = intake.conflicts(pending, p.admitted, sample.tick, ids, describe,
                                             self.adapter.formation_distance)
@@ -238,6 +251,8 @@ class Delegation:
                     if not self.adapter.owned(narrowed, sample):
                         continue
                 if (self.rt.clock() < p.deadline and p.available
+                        and (sample.tick >= p.phase_frame
+                             or game_task_rules.current_phase(p.spec, self.rt.driver, sample) is p.phase)
                         and not game_task_rules.ended(p.spec, self.rt.driver, sample, events)
                         and self._condition(p, sample)):
                     selectors[p.name] = intake, p.admitted
@@ -286,6 +301,8 @@ class Delegation:
                     leftUses=p.remaining,
                     issued=p.used,
                     disabledOptions=sorted(i + 1 for i in p.dropped),
+                    **({"activePhase": p.phase["name"] if p.phase else None}
+                       if "phases" in p.spec else {}),
                     **({"covered": sorted(p.monitor.handled),
                         "eligibleNow":deepcopy(p.monitor.current)} if p.monitor else {}),
                 )
@@ -307,7 +324,7 @@ class Delegation:
                 view["checks"] = list(self.checks.recent)
             return view
 
-    def _compile(self, role, spec, origin, step, *, task=False):
+    def _compile(self, role, spec, origin, step, *, task=False, phased=False):
         fields = {"id", "when", "uses", "durationMs", "options", "intent", "interruptRoute"}
         if task:
             fields.add("lifetime")
@@ -353,7 +370,10 @@ class Delegation:
         if mission:
             if not isinstance(spec.get("scope"), dict) or not spec["scope"]:
                 raise ValueError("explicit task scope required")
-            bindings = self.adapter.bind_scope(deepcopy(spec["scope"]), rule, origin, self.rt.latest)
+            if phased and not callable(getattr(self.adapter, "phase_scope", None)):
+                raise ValueError("adapter cannot enforce phases")
+            scope_rule = dict(rule, phased=True) if phased else rule
+            bindings = self.adapter.bind_scope(deepcopy(spec["scope"]), scope_rule, origin, self.rt.latest)
             if not isinstance(bindings, list) or not bindings:
                 raise ValueError("no eligible task members")
         else:
@@ -403,7 +423,7 @@ class Delegation:
                     compiled = game_task_rules.task(raw, self.rt.driver, self.adapter.events)
                     if "until" in raw and not callable(getattr(self.rt.driver, "preflight_events", None)):
                         raise ValueError("adapter cannot recheck task completion before sending")
-                    p = self._compile(role, compiled, origin, step, task=True)
+                    p = self._compile(role, compiled, origin, step, task=True, phased="phases" in raw)
                     if game_task_rules.ended(raw, self.rt.driver, self.rt.latest, self.rt.events[cursor:]):
                         raise ValueError("task end already observed")
                     p.spec = deepcopy(raw)
@@ -565,7 +585,34 @@ class Delegation:
 
     def _condition(self, p, sample):
         rule = p.spec["when"]
+        if "phases" in p.spec and (not p.phase or not p.phase["actions"]):
+            return False
         return "test" not in rule or game_conditions.matches(rule["test"], self.rt.driver.facts(sample))
+
+    def _phase(self, p, sample, *, writer=False):
+        if "phases" not in p.spec:
+            return
+        late = sample.tick < p.phase_frame
+        if late and (not p.inquiry or sample.tick < p.inquiry.sample.tick):
+            return
+        current = game_task_rules.current_phase(p.spec, self.rt.driver, sample)
+        p.phase_frame = max(p.phase_frame, sample.tick)
+        if current is p.phase:
+            return
+        # Even A -> B -> A needs a new decision. Never carry an old member
+        # event, covered contact, in-flight vote or queued order across an edge.
+        # A native snapshot can veto a ballot, not activate a new branch.
+        if not late:
+            p.phase = None if writer else current
+        if p.inquiry:
+            p.inquiry.invalid.update(p.inquiry.commands)
+        p.monitor.restrict({})
+        p.monitor.handled = frozenset()
+        if not writer and not late:
+            self._log(p, "phase", activePhase=current["name"] if current else None, atFrame=sample.tick)
+
+    def _binding(self, p, binding):
+        return self.adapter.phase_scope(binding, p.phase) if p.phase else binding
 
     def _narrow(self, p, sample):
         """Observations can only remove bindings and in-flight choices; never restore."""
@@ -630,7 +677,7 @@ class Delegation:
         result = {}
         for i, binding in enumerate(p.bindings):
             if i not in p.dropped:
-                result.update(self.adapter.opportunities(binding, sample))
+                result.update(self.adapter.opportunities(self._binding(p, binding), sample))
         return result
 
     def _event_members(self, p, sample):
@@ -641,7 +688,7 @@ class Delegation:
         if not p.monitor.reconsider or not eligible or not handles:
             return set()
         return {uid for i, b in enumerate(p.bindings) if i not in p.dropped
-                for uid in eligible(b, sample) if uid in handles(b)}
+                for uid in eligible(self._binding(p, b), sample) if uid in handles(b)}
 
     def preflight(self, job, previous, current):
         """A writer-only snapshot can invalidate any older permit, never trigger a new task."""
@@ -665,6 +712,7 @@ class Delegation:
                     if game_task_rules.ended(p.spec, self.rt.driver, current, events):
                         self._drop(p, "until", checkedFrame=current.tick)
                         continue
+                self._phase(p, current, writer=True)
                 self._narrow(p, current)
                 if p.monitor and self.active.get(p.name) is p:
                     possible = self._opportunities(p, current) if self._condition(p, current) else {}
@@ -694,6 +742,11 @@ class Delegation:
                 # frame cannot overrule the newer native view. Later loss can.
                 p.inquiry.sighted = current.tick
         try:
+            # Runtime.publish must signal an active helper before any log I/O.
+            # Observe the transition later, even if the new branch also permits this verb.
+            if "phases" in p.spec and (current.tick < p.phase_frame or not p.phase or
+                    game_task_rules.current_phase(p.spec, self.rt.driver, current) is not p.phase):
+                return "task phase changed"
             events = self.rt.driver.preflight_events(previous, current) if "event" in p.spec.get("until", {}) else ()
             if not game_task_rules.ended(p.spec, self.rt.driver, current, events):
                 if p.via == "qwen-mission" and not self._eligible(p.inquiry, source["choice"], current):
@@ -716,6 +769,14 @@ class Delegation:
             if before and before.tick < self.checked.tick and hasattr(self.rt.driver, "preflight_events"):
                 terminal_events = [*events, *self.rt.driver.preflight_events(self.checked, sample)]
             self.checked = None
+        # Resolve once before first-sighting intake. Ownership never depends on
+        # the previous snapshot's branch or on a writer-only positive reading.
+        for p in list(self.active.values()):
+            if "phases" in p.spec:
+                try:
+                    self._phase(p, sample)
+                except (ValueError, KeyError, AttributeError, IndexError, TypeError, OverflowError, RuntimeError):
+                    self._drop(p, "unverified-phase")
         if self.registry:
             self._arrivals(sample, terminal_events)
         for p in list(self.active.values()):
@@ -742,6 +803,8 @@ class Delegation:
                             break
                     if self.active.get(p.name) is not p:
                         continue
+                if sample.tick < p.phase_frame:
+                    continue
                 level = self._condition(p, sample)
                 rising, p.level = level and not p.level, level
                 rule = p.spec["when"]
@@ -778,7 +841,9 @@ class Delegation:
         return (letter not in q.invalid and n not in p.dropped and self.adapter.valid(command, sample)
                 and (p.via != "qwen-mission" or (
                     self._condition(p, sample)
-                    and self.adapter.within_scope(p.bindings[n], command, q.event, sample)
+                    and (not p.phase or (q.event.get("phase") == p.phase["name"]
+                                         and command["params"].get("action") in p.phase["actions"]))
+                    and self.adapter.within_scope(self._binding(p, p.bindings[n]), command, q.event, sample)
                 )))
 
     def _same_menu(self, q, sample):
@@ -793,7 +858,7 @@ class Delegation:
             for n, binding in enumerate(p.bindings):
                 if n in p.dropped:
                     continue
-                for cmd in self.adapter.expand_scope(deepcopy(binding), q.event, sample, q.before):
+                for cmd in self.adapter.expand_scope(deepcopy(self._binding(p, binding)), q.event, sample, q.before):
                     expected.remove((n, cmd))
             return not expected
         except (AttributeError, KeyError, TypeError, IndexError, ValueError, RuntimeError, OverflowError):
@@ -819,6 +884,8 @@ class Delegation:
         return q.consult
 
     def _offer(self, p, sample, event, before=None):
+        if p.phase:
+            event = dict(event, phase=p.phase["name"])
         if "subject" in p.spec["when"]:
             event = dict(event, ids=[str(p.spec["when"]["subject"])])
         candidates = {}
@@ -827,9 +894,12 @@ class Delegation:
             if n in p.dropped:
                 continue
             scoped = p.via == "qwen-mission"
+            b = self._binding(p, b)
             options = (self.adapter.expand_scope(b, event, sample, before) if scoped
                        else self.adapter.expand(b, event, sample))
             for command in options:
+                if p.phase and command["params"].get("action") not in p.phase["actions"]:
+                    raise ValueError("outside current phase")
                 if len(candidates) >= len(LETTERS):
                     self._log(p, "ambiguous", notice=True, reason="too many current options")
                     return
@@ -865,6 +935,8 @@ class Delegation:
             scope=self._display_spec(p)["scope"] if p.via == "qwen-mission" else None,
         )
         p.inquiry = q
+        if p.phase:
+            q.scope["actions"] = list(p.phase["actions"])
         if "maxChoices" in p.spec.get("autonomy", {}) and p.monitor:
             q.opportunities = deepcopy(p.monitor.current)
         self._limits(q, sample)
@@ -1016,6 +1088,8 @@ class Delegation:
         source = dict(id=p.name, via=p.via, grantStep=p.step, question=q.serial, option=n + 1, trigger=q.event.get("index"))
         if p.via == "qwen-mission":
             source["choice"] = selected
+            if "phase" in q.event:
+                source["phase"] = q.event["phase"]
         elif p.via == "direct-task":
             source["intent"] = p.spec["intent"]
         if p.lesson_source:
@@ -1139,9 +1213,13 @@ class Delegation:
                 scope = q.scope
             packet = dict(
                 intent=p.spec.get("intent", ""),
-                event={k: q.event[k] for k in ("kind", "ids", "tick", "trigger") if k in q.event},
+                event={k: q.event[k] for k in ("kind", "ids", "tick", "trigger", "phase") if k in q.event},
                 options={k: deepcopy(cmd["params"]) for k, (_, cmd, _) in q.commands.items()},
             )
+            if "phase" in q.event:
+                phase = next(x for x in p.spec["phases"] if x["name"] == q.event["phase"])
+                if detail := phase.get("intent", "").strip():
+                    packet["intent"] += " / " + detail
             packet["observation"] = self.adapter.project(q.sample, packet)
             if previous:
                 packet["lastOrders"] = previous

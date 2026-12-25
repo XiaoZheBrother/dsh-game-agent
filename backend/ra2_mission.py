@@ -138,9 +138,10 @@ def groups(scope, rule, allowed):
             raise ValueError("too many waypoint actions for a ballot")
         scope = dict(scope, _journey=Waypoints(tuple(points), radius))
     if rule.get("event") == EVENT and (("attack" not in actions and "_journey" not in scope
+                                          and not rule.get("phased")
                                           and not signals and not intake and not scope.get("escort", {}).get("apartActions"))
                                          or mode not in ("group","available")):
-        raise ValueError("opportunity needs attack, visitRadius, apartActions or reinforcements and group or available")
+        raise ValueError("opportunity needs attack, phases, visitRadius, apartActions or reinforcements and group or available")
     if mode in ("group","available"):
         return [scope]
     if mode != "affected" or "event" not in rule:

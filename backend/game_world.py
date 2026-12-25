@@ -61,7 +61,9 @@ class SpatialHistory:
             self.coverage.update(session, tick, (
                 (uid, xy(obj)) for uid, obj in now.items() if obj.get("kind") != "building"
             ), self.visible, visible_contacts(visible, roster), owned=roster,
-                owners={str(e["id"]): e.get("owner") for e in visible})
+                owners={str(e["id"]): e.get("owner") for e in visible},
+                sites=((str(e["id"]), e["type"], e.get("relation", "unknown"), xy(e))
+                       for e in visible if e.get("cell") and e.get("type") and e.get("kind") == "building"))
             for e in visible:
                 if e.get("cell") and str(e["id"]) not in now:
                     self.objects[str(e["id"])] = {

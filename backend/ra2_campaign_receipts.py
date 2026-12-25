@@ -6,6 +6,7 @@ from collections import Counter, defaultdict, deque
 from game_campaign_evidence import xy
 from game_session_log import read_stream
 from ra2_viewer import _accepted
+from ra2_interactions import CLICKS
 
 
 def _subjects(params):
@@ -70,13 +71,26 @@ def _native(params, action, ids, dest, target, queued, receipt):
     )
     if action == "evacuate":
         target = None
-    if action == "capture" and params.get("action") == "attack":
+    if action in CLICKS or (action == "capture" and params.get("action") == "attack"):
         proof = receipt.get("requestedInteractions")
-        if not isinstance(proof, list) or len(proof) != 1 or proof[0].get("requestedOrder") != 1:
+        if (not isinstance(proof, list) or len(proof) != 1 or not isinstance(proof[0], dict)
+                or type(proof[0].get("requestedOrder")) is not int or proof[0]["requestedOrder"] != 1):
             return False
         if proof[0].get("action") != action or _subjects(proof[0]) != ids or proof[0].get("target") != target:
             return False
-        op = "attack"
+        if action in CLICKS:
+            destination = "cell" if action == "harvest" else "target"
+            if (not ids or len(ids) != 1 or xy(proof[0]) != dest or receipt.get("verified") is not False
+                    or set(proof[0]) != {"action", "unit", destination, "requestedOrder"}
+                    or set(queued) != {"action", "unit", destination}
+                    or queued["action"] != action or _subjects(queued) != ids or xy(queued) != dest
+                    or (destination == "target" and str(queued["target"]) != target)
+                    or ("target" in params) != (destination == "target")
+                    or ("cell" in params) != (destination == "cell")
+                    or (destination == "target" and (not target or target in ids or dest is not None))
+                    or (destination == "cell" and (dest is None or target is not None))):
+                return False
+        op = CLICKS.get(action, "attack")
     if params.get("action") != op or xy(params) != dest or params.get("target") != target:
         return False
     if _subjects(params) != ids:

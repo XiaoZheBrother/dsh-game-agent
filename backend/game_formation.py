@@ -133,6 +133,7 @@ class Intake:
     admitted: dict = field(default_factory=dict)
     reserved: str | None = None
     continuing: bool = False
+    excluded_at_birth: set = field(default_factory=set)
 
     @classmethod
     def compile(cls, spec, decode):
@@ -170,7 +171,7 @@ class Intake:
             if tick > first.tick or uid not in ids:
                 continue
             prior = describe(uid)
-            if (tick <= since or not self.matches(prior, distance)
+            if (uid in self.excluded_at_birth or tick <= since or not self.matches(prior, distance)
                     or prior.identity != first.identity or (tick == first.tick and prior.point != first.point)):
                 yield uid
 
@@ -226,7 +227,8 @@ class Registry:
                 continue
             eligible = [
                 name for name, (intake, tick) in permits.items()
-                if first.tick > tick and intake.remaining and intake.matches(first, distance)
+                if uid not in intake.excluded_at_birth and first.tick > tick
+                and intake.remaining and intake.matches(first, distance)
                 and intake.matches(current, distance)
             ]
             if len(eligible) > 1:

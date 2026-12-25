@@ -58,6 +58,9 @@ GUIDE = (
     'until 命中、本地交还、失去成员或本局会话结束。无需定期续签，不能跨局或重连。'
     '不同编队用不同 id，普通编队同名重授才会更换名单，不自动拉入新成员。'
     '可在 when 加 reconsiderOn 事件名数组。成员事件可独立触发已有权限内的选择，未授予的动作不会自动开放。'
+    '同一 opportunity 任务可选填顶层 phases:[{name,test,actions,intent?},…]。'
+    '由你按公开事实划分阶段，进入阶段时本地可重新选择，actions 只能取 scope.actions 的子集。'
+    '同时匹配、多义、条件未知、无匹配或空动作时暂停本地发令。各阶段共用原范围、次数和交还条件。'
     'leftMs 或 leftUses 为 null 表示未另限，eligibleNow 为当前可选范围，covered 仅表示已交本地处理。'
 )
 

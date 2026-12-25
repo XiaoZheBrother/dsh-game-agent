@@ -104,6 +104,27 @@ class Briefings:
         return True
 
 
+class DeliveredFacts:
+    """Hold ordinary inspect votes for the next observation when the fact is already in this turn.
+
+    A vote does not establish that a fact was delivered. Only full game views replace
+    the comparison set. Urgency, an unseen subject or a change defeats coalescing.
+    """
+
+    def __init__(self):
+        self.known = {}
+        self.deferred = set()
+
+    def replace(self, keys):
+        self.known = dict(keys)
+
+    def redundant(self, proposal, current):
+        uid = str(proposal.get("subject"))
+        return bool(proposal.get("signal") == "contact" and proposal.get("action") == "inspect"
+                    and proposal.get("urgent") is False and not proposal.get("target")
+                    and current is not None and self.known.get(uid) == current)
+
+
 class Watch:
     """A cursor independent of admission and of the model's in-flight supplements."""
 

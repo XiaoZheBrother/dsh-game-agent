@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sqlite3
+import warnings
 from collections import defaultdict
 from itertools import chain
 from pathlib import Path
 
+import game_sites
 from game_campaign import Archive, Memories, asset_key, board_key, checkpoints, fingerprint
 from game_survey import ContactLog, Survey, visible_contacts
 from game_mission_course import CampaignGoals
@@ -17,7 +20,7 @@ from ra2_tactical_memory import Recorder
 from game_campaign_evidence import Trace, xy
 from game_campaign_review import evidence, reflection_context, selected_point
 from game_control import Subject
-from game_realtime import atomic, compact
+from game_realtime import Sample, atomic, compact
 from game_session_log import read_samples, read_stream
 from ra2_campaign_receipts import accepted_orders
 
@@ -46,6 +49,10 @@ SURVEY = (
     "resources.roster=[类型,现有,新入,离开,侧栏列出]，新入和离开含归属变化，不等于生产与阵亡。操作者的 mission 省略未变项。"
     "以完成任务为目标，能补充兵力时同时考虑补充速度、可用资源、时间和错过机会的代价，战损只是其中一项。风险与打法自行判断。"
     "仅 strategy 的战略报告可另附 milestone(自己定义的阶段名，同一阶段沿用)、trackTypes(希望持续关注的型号列表，[]清空)，只影响观察。"
+    "可另用 objective:{type,cell可省,byTypes可省} 持续跟踪一个地点及要对照的己方型号数组，null 解除。只对照目击过的地点。"
+    "sites 以型号和格定位，lastSeen 为末见帧，inView=false 表示历史，distinctIds 是见过的不同编号数，不等于摧毁次数。"
+    "distance=[己方型号,当前最近格距或null,跟踪中最短格距,当时帧]，按横纵较大差计算，不代表可通行。"
+    "reconsider 表示多次给同一地点下令时另一处跟踪指标未改善，结合原任务和新证据判断继续还是调整，不能由此直接断言失败。"
     "\n地图记录只含自己走过和当时屏幕所见。survey 是本局轨迹，分区坐标为格坐标整除 sectorSize。"
     "sinceLast=[新增区数,跨区次数,其中进入已走区次数]；newSectorFrame 是最近拓展的帧。"
     "sameGround=[本角色观测己方足迹未扩展的秒数,期间跨入旧区次数,其中同一单位A到B再回A次数,新见的区域和型号组合数]。按单位计，编队、护航或防守也会产生往返。"
@@ -570,8 +577,59 @@ class CampaignMemory:
 
     def adopt(self, sample, advice, mission):
         if self.survey and sample.session == self.session and mission.get("frame") == sample.tick:
+            game_sites.validate_focus(advice)
             with self.survey.coverage.lock:
+                if sample.tick < self.goals.goal.get("frame", -1):
+                    return
                 self.goals.adopt(sample.tick, advice, mission["totals"])
+                if self.survey.coverage.search:
+                    self.survey.coverage.search.sites.adopt(advice)
+
+    def replay_plans(self, root, receipts_until):
+        """Merge accepted observation goals with receipts at their original times.
+
+        Never restore a watch, an authorization, an action or an external suggestion.
+        A model's source frame can predate acceptance by many seconds.
+        """
+        try:
+            rows = read_stream(root, "strategy")
+        except (ValueError, UnicodeError):
+            warnings.warn("Unreadable strategy history. Resuming without previous observation goals.", stacklevel=2)
+            return receipts_until
+
+        def valid():
+            for row in rows:
+                if (not isinstance(row, dict) or row.get("kind") != "strategy" or row.get("status") != "available"
+                        or row.get("session") != self.session or type(row.get("frame")) is not int
+                        or type(row.get("at")) not in (float, int) or not math.isfinite(row["at"])):
+                    continue
+                mission, raw = row.get("mission"), row.get("advice")
+                if (not isinstance(mission, dict) or mission.get("frame") != row["frame"]
+                        or not isinstance(mission.get("totals"), dict) or not isinstance(raw, dict)
+                        or any(type(n) is not int or n < 0 for n in mission["totals"].values())
+                        or any(not isinstance(raw.get(k, ""), str) for k in ("goal","watch"))):
+                    continue
+                data = {k:raw[k] for k in ("goal","watch","milestone","objective","trackTypes") if k in raw}
+                try:
+                    game_sites.validate_focus(data)
+                except ValueError:
+                    continue
+                yield row["at"], row["frame"], data, mission
+
+        stream = valid()
+        item = next(stream, None)
+
+        def through(at, *, before_frame=None):
+            nonlocal item
+            tick = self.survey.coverage.tick if before_frame is None else before_frame
+            while item and item[0] <= at and item[1] <= tick:
+                when, frame, advice, mission = item
+                receipts_until(when, before_frame=before_frame)
+                self.adopt(Sample(self.session, frame, {}), advice, mission)
+                item = next(stream, None)
+            receipts_until(at, before_frame=before_frame)
+
+        return through
 
     def course(self, role, sample):
         cover = self.survey.coverage
@@ -585,6 +643,8 @@ class CampaignMemory:
             report = self.goals.snapshot(cover.search.course, sample.tick, len(cover.passed), cover.moves,
                                          world.get("cash"), available, queues, full=role != "intel")
             if report:
+                if role in ("front", "strategy"):
+                    report.update(cover.search.sites.snapshot())
                 self.goals.compare(role, getattr(sample, "clock", None), report)
             return report
 
