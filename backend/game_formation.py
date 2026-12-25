@@ -65,6 +65,10 @@ class Escort:
     positions: dict = field(default_factory=dict)
     generation: int = 0
     separated: bool = False
+    checked_at: int = -1
+    apart_at: int = -1
+    joined_at: int = -1
+    uncertain: bool = False
 
     @classmethod
     def compile(cls, scope, bind):
@@ -99,15 +103,47 @@ class Escort:
             state = "unknown"
         else:
             gap = max(min(distance(points[k], pos) for pos in positions.values()) for k in units)
-            state = "apart" if gap > (self.resume if self.separated else self.limit) else "together"
+            state = self._distance_state(gap)
         return state, gap, positions, peers
 
-    def update(self, measured):
+    def _distance_state(self, gap):
+        if self.uncertain and self.resume < gap <= self.limit:
+            return "unknown"
+        return "apart" if gap > (self.resume if self.separated else self.limit) else "together"
+
+    def update(self, measured, tick):
+        """Two observation streams share a roster. Older evidence can only restrict it."""
         state, gap, positions, peers = measured
-        changed = self.state != state or self.peers.keys() != peers.keys()
+        lost = self.peers.keys() != peers.keys()
+        late = tick < self.checked_at
+        # A later regroup cannot rehabilitate a ballot which crossed an
+        # interruption. Report the edge even if the final state is identical.
+        crossed = late and (gap is None or (gap > self.limit and tick > self.apart_at)
+                            or (gap <= self.resume and self.separated and tick > self.joined_at))
+        if gap is not None:
+            if gap > self.limit:
+                self.apart_at = max(self.apart_at, tick)
+            elif not late and gap <= self.resume:
+                self.joined_at = tick
+            if not late and (gap <= self.resume or gap > self.limit):
+                self.uncertain = False
+        if late:
+            if lost:
+                # The nearest peer on the newer read might be one of the
+                # departed. Do not reuse its distance or rally destination.
+                state, gap, positions = ("unknown" if peers else "lost"), None, {}
+                self.joined_at = -1
+                # The surviving peers might have been out of range. A
+                # distance in the hysteresis band cannot establish either branch.
+                self.uncertain = True
+            else:
+                state, gap, positions = self.state, self.gap, self.positions
+        self.checked_at = max(self.checked_at, tick)
+        self.separated = self.apart_at >= 0 and self.apart_at >= self.joined_at
+        if gap is not None:
+            state = self._distance_state(gap)
+        changed = self.state != state or lost or crossed
         self.state, self.gap, self.positions, self.peers = state, gap, positions, peers
-        if state in ("apart", "together"):
-            self.separated = state == "apart"
         if changed:
             self.generation += 1
         return changed

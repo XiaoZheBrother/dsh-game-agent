@@ -176,6 +176,9 @@ def preflight(request, view, *, locating=False):
 
 class Field:
     scope_help = ra2_mission.HELP
+    plan_help = (
+        "单单位 move/attack-move 的 do 段可选 locate:true，画外才定位一次，见到并核实才下令。"
+    )
     member_events = frozenset({"damage", "joined"})
 
     @staticmethod
@@ -193,6 +196,27 @@ class Field:
     @staticmethod
     def member_handles(binding):
         return binding[0]["units"]
+
+    @staticmethod
+    def plan_claims(binding):
+        """Same write ownership keys as the normal order dispatcher."""
+        return frozenset("entity:" + uid for uid in binding[0]["units"])
+
+    @staticmethod
+    def can_locate(binding):
+        cmd, _ = binding
+        return cmd["action"] in ra2_mission.TRAVEL and len(cmd["units"]) == 1
+
+    @classmethod
+    def expand_located(cls, binding, event, sample):
+        """Only a pre-bound travel order may spend an explicit focus permission."""
+        cmd, bound = binding
+        if not cls.can_locate(binding):
+            raise ValueError("unsupported focus action")
+        if cmd["units"][0] in entities(sample.world, "entities"):
+            yield from cls.expand(binding, event, sample)
+        elif cls.owned(binding, sample):
+            yield dict(method="order-group", params=deepcopy(cmd), boundMembers=deepcopy(bound), locateNew=True)
 
     @staticmethod
     def tracked_handles(binding):
@@ -246,7 +270,7 @@ class Field:
     @classmethod
     def update_escort(cls, binding, sample):
         scope = binding[0]
-        if (link := scope.get("_escort")) and link.update(cls._measure(scope, sample)):
+        if (link := scope.get("_escort")) and link.update(cls._measure(scope, sample), sample.tick):
             return link.public()
 
     def bind_scope(self, scope, rule, origin, current):
@@ -272,7 +296,7 @@ class Field:
             else:
                 bound = unchanged(data["units"])
             if link := data.get("_escort"):
-                link.update(self._measure(data, current))
+                link.update(self._measure(data, current), current.tick)
             bindings.append((data, bound))
         return bindings
 
@@ -570,7 +594,7 @@ class Field:
             + "。move、attack-move 另写 cell:{x,y}；attack 另写可见目标 target ID，"
             "或仅在 contact 触发时写 targetOwner 数字限定新出现对象的所有者。其余动作不加参数。"
             "登记与执行都核对身份；执行者须在视野内。只有 scope.mode=available 允许按可用子集行动。"
-            "除显式授权增援定位外不代移镜。事件范围 "
+            "除显式授权的增援定位或预案单单位定位外不代移镜。事件范围 "
             + ",".join(sorted(self.events))
             + "。"
         )
@@ -607,6 +631,18 @@ class Field:
         if bound != identities(current.world, cmd, require_visible=False):
             raise ValueError("binding changed during deliberation")
         return cmd, bound
+
+    @staticmethod
+    def still_controlled(binding, sample):
+        """Once sent, a target leaving view is evidence, not a lost friendly actor."""
+        cmd, bound = binding
+        actors = cmd["units"]
+        try:
+            return (game_formation.viable(cmd, len(actors))
+                    and identities(sample.world, {"units": actors}, require_visible=False)
+                    == {uid: bound[uid] for uid in actors})
+        except (TypeError, ValueError, KeyError):
+            return False
 
     @staticmethod
     def owned(binding, sample):
