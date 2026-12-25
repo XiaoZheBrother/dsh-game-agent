@@ -101,6 +101,91 @@ class EntryTests(unittest.TestCase):
         self.assertTrue(from_profile.event_driven and from_profile.crew)
         self.assertEqual(ra2_campaign.crew_routing(from_profile), TEAM)
 
+    def test_camera_switches_and_profile_are_shared_across_all_entries(self):
+        profile = json.loads(self.profile.read_text("utf8"))
+        director = self.plugin()
+        self.assertFalse(director.realtime.arguments("match-A").no_auto_camera)
+        self.profile.write_text(json.dumps(dict(profile, autoCamera=False)), "utf8")
+        self.assertTrue(director.realtime.arguments("match-A").no_auto_camera)
+        for mode in ("campaign", "skirmish"):
+            flags = self.args + ["--mode", mode, "--brief", "basic"]
+            self.assertTrue(ra2_campaign.options(flags).no_auto_camera)
+            self.assertFalse(ra2_campaign.options(flags + ["--auto-camera"]).no_auto_camera)
+            self.assertTrue(ra2_campaign.options(flags + ["--no-auto-camera"]).no_auto_camera)
+        self.profile.write_text(json.dumps(dict(profile, autoCamera="false")), "utf8")
+        with self.assertRaisesRegex(ValueError, "autoCamera"):
+            director.realtime.arguments("match-A")
+
+    def test_shared_play_check_is_read_only_and_rejects_conflicting_modes(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        import ra2_play
+
+        with patch.object(ra2_campaign, "run_owned", side_effect=AssertionError("started a game")):
+            for mode in ("campaign", "skirmish"):
+                flags = self.args + ["--mode", mode, "--check", "--no-auto-camera"]
+                if mode == "campaign":
+                    flags += ["--brief", "test-only brief"]
+                output = StringIO()
+                with redirect_stdout(output):
+                    ra2_play.cli(flags)
+                info = json.loads(output.getvalue())
+                self.assertEqual(info["mode"], mode)
+                self.assertEqual(info["digest"], game_entry.verify()["digest"])
+                self.assertFalse(info["launch"] or info["autoCamera"])
+                self.assertEqual(info["models"], TEAM)
+                self.assertFalse((self.root / "campaign").exists())
+            for invalid in ([], ["--mode", "campaign"],
+                            ["--mode", "skirmish", "--require-study"],
+                            ["--mode", "campaign", "--mode", "skirmish"],
+                            ["--mode", "skirmish", "--auto-camera", "--no-auto-camera"]):
+                with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                    ra2_play.cli(self.args + ["--check", *invalid])
+        output_dir = self.root / "campaign"
+        output_dir.mkdir()
+        game_entry.bind_mode(output_dir, "skirmish", channel="different")
+        with self.assertRaisesRegex(RuntimeError, "channel"):
+            ra2_play.cli(self.args + ["--check", "--mode", "skirmish"])
+
+    def test_check_does_not_approve_unresolved_receipts_or_changed_roles(self):
+        import ra2_play
+
+        target = self.root / "campaign"
+        target.mkdir()
+        flags = [*self.args, "--mode", "skirmish", "--check"]
+        (target / "dispatch.jsonl").write_text('{"key":"1.1","status":"checking"}\n', "utf8")
+        with self.assertRaisesRegex(RuntimeError, "original receipts"):
+            ra2_play.cli(flags)
+        (target / "dispatch.jsonl").write_text("", "utf8")
+        game_entry.bind_mode(target, "skirmish", "S", channel=self.channel)
+        model = target / "model-binding.json"
+        model.write_text(json.dumps({"session": "S", "requested": "different"}), "utf8")
+        with self.assertRaisesRegex(RuntimeError, "Different model"):
+            ra2_play.cli(flags)
+        model.write_text(json.dumps({"session": "S", "requested": "fast", "guideEnabled": True}), "utf8")
+        with self.assertRaisesRegex(RuntimeError, "web access"):
+            ra2_play.cli(flags)
+        model.write_text(json.dumps({"session": "other", "requested": "fast"}), "utf8")
+        with self.assertRaisesRegex(RuntimeError, "session"):
+            ra2_play.cli(flags)
+        self.assertEqual({p.name for p in target.iterdir()},
+                         {"dispatch.jsonl", "model-binding.json", "match-mode.json"})
+
+    def test_shared_play_dispatches_one_selected_mode_to_same_controller(self):
+        import ra2_play
+
+        for mode in ("campaign", "skirmish"):
+            with patch.object(ra2_campaign, "run_owned") as run:
+                ra2_play.cli(self.args + ["--mode", mode, "--brief", "test"])
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0].mode, mode)
+
+    def test_new_game_modules_from_an_older_backend_are_rejected(self):
+        for name in ("ra2_viewer", "game_senses", "game_tactical_memory", "ra2_tactical_memory"):
+            with patch.dict(sys.modules, {name: SimpleNamespace(__file__=str(self.root / (name + ".py")))}):
+                with self.assertRaisesRegex(RuntimeError, "Mixed game backends"):
+                    game_entry.verify()
+
     def test_offline_evidence_never_enables_a_missing_role_or_chooses_a_model(self):
         from contextlib import redirect_stderr
         from io import StringIO

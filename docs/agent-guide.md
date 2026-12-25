@@ -57,7 +57,7 @@ Invoke-RestMethod 'http://127.0.0.1:3098/api/game/records'
 在游戏插件安装目录或源码目录运行下例。准备好上面的配套依赖、已登录的 Codex CLI 和已连接的游戏客户端。将示例路径、频道、任务简报与模型名换成本机实际值。独立运行时保持控制台的自主操作关闭。
 
 ```powershell
-python backend/ra2_campaign.py --skill "D:/my-ra2/.agents/skills/ra2-battle-control" --channel trial --persona "D:/my-agent/SOUL.md" --brief "当前关卡显示的任务目标" --output "D:/my-games/team-001" --live-backend "D:/plugins/dsh-live-studio/backend" --crew --model "<操作模型>" --strategy-model "<参谋模型>"
+python backend/ra2_play.py --mode campaign --skill "D:/my-ra2/.agents/skills/ra2-battle-control" --channel trial --persona "D:/my-agent/SOUL.md" --brief "当前关卡显示的任务目标" --output "D:/my-games/team-001" --live-backend "D:/plugins/dsh-live-studio/backend" --crew --model "<操作模型>" --strategy-model "<参谋模型>"
 ```
 
 两个模型参数都要填，允许填同一个模型。开局后用输出目录的 `game-roles.json` 核对五个分工，用 `crew-threads.json` 核对各自的会话。五路请求会共享账号额度，只有前线和基地能向同一个执行器提交游戏操作。换新局要换输出目录。
@@ -147,13 +147,18 @@ python backend/game_study.py --database $book --game 红警2 --brief $brief
 
 ## 控制台、战役和遭遇战
 
-源码中的 `backend/ra2_campaign.py` 可独立控制**已连接的一局**。使用配置好的 Codex CLI、实战目录和真实游戏简报，不与直播控制台同时占用同一频道。下例使用本地配套插件，已连接的频道为 `trial`。运行前将路径及简报换成自己的。
+控制台连接遭遇战。单独录制时，在已安装的游戏插件根目录运行 **同一条命令**，用 `--mode` 选一局战役或遭遇战。两种方式共用同一套控制器，同一频道只开一个。先配置 Codex CLI，把路径、频道和任务简报换成自己的。
 
 ```powershell
-python backend/ra2_campaign.py --skill "D:/my-ra2/.agents/skills/ra2-battle-control" --channel trial --persona "D:/my-agent/SOUL.md" --brief "当前关卡显示的任务目标" --output "D:/my-games/match-001" --live-backend "D:/plugins/dsh-live-studio/backend" --guide
+$play = @('--skill', 'D:/my-ra2/.agents/skills/ra2-battle-control', '--channel', 'trial', '--persona', 'D:/my-agent/SOUL.md', '--viewer-home', 'D:/my-agent-data', '--experience', 'D:/my-agent-data/game-experience.sqlite3')
+python backend/ra2_play.py @play --mode campaign --brief "当前关卡显示的任务目标" --output "D:/my-games/story-001" --check
+python backend/ra2_play.py @play --mode skirmish --output "D:/my-games/battle-001" --check
 ```
 
-遭遇战用同一命令，把入口换成 `backend/ra2_skirmish.py` 并去掉 `--brief`。控制台、战役和遭遇战共用实时控制器。每局独用一个输出目录，恢复时保持原频道、对局标识和模式。传入 `--experience` 可与控制台共用经验库。
+- `--check` 只读检查版本、模式、已记录的频道、分工、导播和战前资料。检查不会连接游戏、启动模型或写入对局。完整的会话、地图和实时控制权仍在接管时核对。确认后，对已连接的那一局去掉 `--check`。每局独用一个目录，恢复时沿用原频道、模式、存档和经验库。旧脚本 `ra2_campaign.py` 和 `ra2_skirmish.py` 仍可用。
+- 战役需要 `--brief`。已有本机关卡资料时可以要求 `--require-study`，缺资料会在接管前停止。允许查外部攻略须另加 `--guide`。遭遇战不载入战役路线和关卡资料。
+- 自动导播默认开启，交火时优先选择双方都看得见的位置。战斗指令优先。手动移镜保留六秒，`follow` 指定编队会持续接管，传空数组解除。关闭导播仍可自主移镜和跟拍。
+- 单局加 `--no-auto-camera` 关闭或 `--auto-camera` 开启。要让控制台和以后两种模式都沿用同一偏好，在已配置的 `<home>/dsh-game-agent/realtime.json` 中加 `"autoCamera": false` 或 `true`。保留原有字段。单局值优先，不会改写配置。
 
 **同关重打。** 固定 `--experience`、`--viewer-home`、原始简报和玩家席位。战役建议用 `--scenario-asset 路径` 指定本次实际选择的关卡文件，分包可重复传参，同时包含选择文件与地图包。只计算指纹，不能只传共用的游戏文件。重连时沿用同一组文件。未指定时仍按开局可见地标或初始队伍匹配，动态出场可能无法命中。遭遇战不读旧路线。
 
@@ -175,7 +180,7 @@ python backend/ra2_campaign_memory.py --experience "D:/my-games/experience.sqlit
 
 剪辑复盘时，先看 `同关来源.json` 和 `同关背板.json` 确认旧局范围与本局入库结果，再用 `成败对照.json` 找同一地标、同一句提示和原录像时间。分开核对当时提供的旧记录、角色明确提过的想法、已提交的命令和后来实际看到的结果。仅凭画面相似不能推断她采纳了哪条经验。缺录制时钟时不推算视频秒数。若有 `同关背板异常.json`，先核查原始结算和观测日志。
 
-用 `python backend/game_entry.py` 查看当前控制器摘要。需要固定本机版本时，把结果中的 `engine` 和 `digest` 写到 `<home>/dsh-game-agent/realtime.json`，用 `--viewer-home` 指定同一目录。可选字段有 `ocr`、`experience` 和 `models`。配置模型时同时填写 `front`、`base`、`intel`、`strategy`、`speaker`。运行 `python backend/game_entry.py --home <home>` 可单独核对摘要。升级时核对新包后更新摘要，重启游戏服务。版本不匹配会停止接管。
+用 `python backend/game_entry.py` 查看当前控制器摘要。需要固定本机版本时，把结果中的 `engine` 和 `digest` 写到 `<home>/dsh-game-agent/realtime.json`，用 `--viewer-home` 指定同一目录。可选字段有 `autoCamera`、`ocr`、`experience` 和 `models`。配置模型时同时填写 `front`、`base`、`intel`、`strategy`、`speaker`。运行 `python backend/game_entry.py --home <home>` 可单独核对摘要。升级时核对新包后更新摘要，重启游戏服务。版本不匹配会停止接管。
 
 - 默认沿用配套游戏会话的模型，也可以用 `--model` 指定本局模型。单模型下，游戏、查攻略和复盘复用一个会话。去掉 `--guide` 可关闭网页搜索。
 - 双模型可在上面的命令后加 `--model <快速模型> --strategy-model <全局模型>`，请改用本机可用的模型名。整局复用一个操作会话和一个只读参谋会话。操作会话负责操控、选择是否说话和复盘。参谋在后台看局势，回答操作方的提问，启用攻略后按需查询。参谋不能直接下指令。两路模型都会消耗额度，只影响这一局。

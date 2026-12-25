@@ -8,61 +8,11 @@ from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parent
 ENGINE = "realtime-v2"
-CORE = (
-    "game_framing",
-    "ra2_framing",
-    "game_campaign",
-    "game_campaign_evidence",
-    "game_campaign_review",
-    "game_survey",
-    "game_mandate",
-    "game_world",
-    "ra2_campaign_memory",
-    "ra2_campaign_receipts",
-    "game_cooperation",
-    "game_conditions",
-    "game_contingency",
-    "game_task_rules",
-    "game_shadow",
-    "game_response_review",
-    "game_control",
-    "ra2_selection",
-    "game_dispatch",
-    "game_realtime",
-    "game_loop",
-    "ra2_realtime",
-    "ra2_campaign",
-    "game_crew",
-    "game_attention",
-    "game_local_advice",
-    "game_local_ballot",
-    "game_ballot_replay",
-    "game_operations",
-    "game_principles",
-    "game_study",
-    "game_supply",
-    "ra2_operations",
-    "game_proposal",
-    "game_local_memory",
-    "game_experience",
-    "viewer_learning",
-    "game_delegation",
-    "game_formation",
-    "ra2_delegation",
-    "ra2_mission",
-    "ra2_attention",
-    "game_admission",
-    "ra2_crew",
-    "ra2_building",
-    "game_director",
-    "game_adapter",
-    "ra2_live",
-    "game_progress",
-    "ra2_travel",
-    "game_match_actor",
-    "game_turn",
-    "game_advisor",
-)
+# Include the entire shipped controller, also modules imported lazily by the
+# observer and the replay tools. A new module must never need a second allowlist.
+CORE = tuple(sorted(
+    p.stem for p in BACKEND.glob("*.py") if not p.name.startswith("test_")
+))
 
 
 def identity(folder=BACKEND):
@@ -104,6 +54,8 @@ def profile_data(home):
         raise ValueError("Unrecognized game-only runtime configuration")
     if not isinstance(data.get("digest"), str) or not data["digest"]:
         raise ValueError("Missing game engine digest")
+    if "autoCamera" in data and type(data["autoCamera"]) is not bool:
+        raise ValueError("autoCamera must be a boolean")
     return data
 
 
@@ -114,6 +66,8 @@ def defaults(args):
         or os.environ.get("DAFEIYU_PREFILL_HOME")
     )
     data = profile_data(home)
+    if getattr(args, "no_auto_camera", None) is None:
+        args.no_auto_camera = not (data or {}).get("autoCamera", True)
     if not data:
         return
     args.expected_digest = data["digest"]
@@ -162,7 +116,7 @@ def defaults(args):
         args.ocr = True
 
 
-def bind_mode(root, mode, session=None, *, channel=None):
+def bind_mode(root, mode, session=None, *, channel=None, check_only=False):
     from game_realtime import atomic
 
     path = root / "match-mode.json"
@@ -185,7 +139,8 @@ def bind_mode(root, mode, session=None, *, channel=None):
         receipt = json.loads(legacy.read_text("utf8"))
         if receipt.get("channel") not in (None, channel) or receipt.get("mode", mode) != mode:
             raise RuntimeError("Match metadata belongs to another game channel or mode")
-    atomic(path, {"mode": mode, "session": session, "channel": channel})
+    if not check_only:
+        atomic(path, {"mode": mode, "session": session, "channel": channel})
 
 
 if __name__ == "__main__":

@@ -40,21 +40,26 @@ from viewer_learning import ViewerLearning
 
 
 def options(argv=None, *, default_mode="campaign"):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--skill", type=Path, required=True)
     p.add_argument("--persona", type=Path, required=True)
     p.add_argument("--viewer-home", type=Path, help="可选的 DSH 共享记忆根目录，默认沿用当前 DSH_HOME")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--channel", required=True)
     p.add_argument("--port", type=int, default=15180)
-    p.add_argument("--mode", choices=("campaign","skirmish"), default=default_mode)
+    p.add_argument("--mode", choices=("campaign", "skirmish"), action="append", required=default_mode is None)
+    p.add_argument("--check", action="store_true", help="Check controller, mode and reading without starting a match")
     p.add_argument("--brief", help="Current native briefing (required for campaigns)")
     p.add_argument("--scenario-asset", type=Path, action="append",
                    help="Exact selected scenario/variant files, hashed only; repeat for multipart packages")
     p.add_argument("--experience", type=Path, help="Existing game-only experience store")
     p.add_argument("--memory", type=Path)
     p.add_argument("--guide", action="store_true")
-    p.add_argument("--no-auto-camera", action="store_true", help="Keep camera control entirely manual")
+    camera = p.add_mutually_exclusive_group()
+    camera.add_argument("--auto-camera", action="store_false", dest="no_auto_camera",
+                        help="Follow combat automatically when the camera is free")
+    camera.add_argument("--no-auto-camera", action="store_true", help="Keep camera control entirely manual")
+    p.set_defaults(no_auto_camera=None)
     p.add_argument("--require-study", action="store_true",
                    help="Require a matching offline briefing before connecting. Does not grant web access.")
     p.add_argument("--model", help="This match only. Default: host game provider.")
@@ -104,7 +109,10 @@ def options(argv=None, *, default_mode="campaign"):
         default=DEFAULT_SCENE_MS,
         help="Review stale scene commentary before playback (milliseconds from observation).",
     )
-    args=p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.mode and len(args.mode) != 1:
+        p.error("specify --mode only once")
+    args.mode = args.mode[0] if args.mode else default_mode
     if args.scenario_asset and args.mode != "campaign":
         p.error("scenario assets require campaign mode")
     if args.require_study and args.mode != "campaign":
@@ -332,13 +340,53 @@ class CampaignTools:
         return {"error": "unavailable"}
 
 
+def checked_journal(args, root, binding):
+    """Shared read-only launch and recovery checks, before acquiring a writer."""
+    if args.sample_ms < 1:
+        raise ValueError("sample-ms must be positive")
+    slow_model = getattr(args, "strategy_model", None)
+    if slow_model and (not args.model or not 0 < args.strategy_interval < args.strategy_ttl < float("inf")):
+        raise ValueError("Dual model games require an explicit player and valid strategy timing")
+    if (root / "原生结算.json").exists():
+        raise RuntimeError("Completed game. Use a new folder for the next session.")
+    journal = read_stream(root, "dispatch")
+    check_journal(journal)
+    if not binding and (journal or (root / "Codex会话.json").exists() or (root / "turns.jsonl").exists()):
+        raise RuntimeError("Missing original model/thread binding")
+    return journal
+
+
+def check_launch(args):
+    """Inspect one proposed launch without opening a channel, writer, or model session."""
+    build = game_entry.verify(getattr(args, "expected_digest", None))
+    root = args.output.resolve()
+    path = root / "model-binding.json"
+    binding = json.loads(path.read_text("utf8")) if path.exists() else None
+    game_entry.bind_mode(root, args.mode, (binding or {}).get("session"),
+                         channel=args.channel, check_only=True)
+    checked_journal(args, root, binding)
+    study = preflight_study(args, binding)
+    reading = study.binding(args.local_experience) if study else None
+    crew = crew_routing(args)
+    bind_roles(root, binding, args.model, args.strategy_model, args.guide, crew,
+               reading=reading, check_only=True)
+    return dict(
+        build, launch=False, mode=args.mode, channel=args.channel,
+        autoCamera=not args.no_auto_camera, models=crew,
+        eventDriven=args.event_driven, localMemory=args.local_experience, reading=reading,
+    )
+
+
 def main(args):
-    game_entry.verify(getattr(args,"expected_digest",None))
+    if getattr(args, "check", False):
+        print(json.dumps(check_launch(args), ensure_ascii=False))
+        return
+    game_entry.verify(getattr(args, "expected_digest", None))
     with exclusive_output(args.output.resolve()):
         return run_owned(args)
 
 
-def bind_roles(root, binding, player, planner, guide, crew=None, *, reading=None):
+def bind_roles(root, binding, player, planner, guide, crew=None, *, reading=None, check_only=False):
     """Bind the model roles before opening either conversation, including legacy resumes."""
     route = root / "game-roles.json"
     roles = {"player": player, "planner": planner, "guideEnabled": guide}
@@ -372,7 +420,7 @@ def bind_roles(root, binding, player, planner, guide, crew=None, *, reading=None
     if route.exists():
         if json.loads(route.read_text("utf8")) != roles:
             raise RuntimeError("Game roles differ from the saved session")
-    else:
+    elif not check_only:
         atomic(route, roles)
 
 
@@ -526,9 +574,8 @@ def run_owned(args):
     study = preflight_study(args, binding)
     reading = study.binding(getattr(args, "local_experience", False)) if study else None
     root.mkdir(exist_ok=True, parents=True)
-    game_entry.bind_mode(root, mode, channel=args.channel)
-    if args.sample_ms < 1:
-        raise ValueError("sample-ms must be positive")
+    game_entry.bind_mode(root, mode, (binding or {}).get("session"), channel=args.channel)
+    journal = checked_journal(args, root, binding)
     slow_model = getattr(args, "strategy_model", None)
     crew_models = crew_routing(args)
     team_mode = crew_models is not None
@@ -545,14 +592,6 @@ def run_owned(args):
         from ra2_delegation import present
         sidecar_config = (LocalChoice(port, os.environ.pop("GAME_ADVICE_KEY", ""), present=present),
                           ra2_attention.Priorities(getattr(args, "attention_weights", None)))
-    if slow_model and (not args.model or not 0 < args.strategy_interval < args.strategy_ttl < float("inf")):
-        raise ValueError("Dual model games require an explicit player and valid strategy timing")
-    if (root / "原生结算.json").exists():
-        raise RuntimeError("Completed game. Use a new folder for the next session.")
-    journal = read_stream(root, "dispatch")
-    check_journal(journal)
-    if not binding and (journal or (root / "Codex会话.json").exists() or (root / "turns.jsonl").exists()):
-        raise RuntimeError("Missing original model/thread binding")
     from game_world import SpatialHistory
 
     timeline = SpatialHistory()

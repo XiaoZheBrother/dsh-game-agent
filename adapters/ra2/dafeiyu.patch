@@ -22,7 +22,7 @@ index 35de826..608f596 100644
    supportPowers?: { type: string; tab: number; ready: boolean; onHold: boolean; requiresTarget: boolean }[];
    /** Native player targeting mode, including a subsequent click of a multi-stage power. */
 diff --git a/docs/AI_CONTROL.md b/docs/AI_CONTROL.md
-index 10a1030..3858bb3 100644
+index 10a1030..feebee9 100644
 --- a/docs/AI_CONTROL.md
 +++ b/docs/AI_CONTROL.md
 @@ -4,6 +4,19 @@ The browser runs the original game. A loopback server routes JSON requests from
@@ -45,6 +45,15 @@ index 10a1030..3858bb3 100644
  ## Distribute the control skill
  
  The complete CLI, `serve` router, client helpers and agent launcher live in
+@@ -111,6 +124,8 @@ The raw action is `command` with `action: "exit-battle"` and the ordinary `sessi
+ 
+ ## Observe and command
+ 
++For supported RA2 1.006 and Yuri builds, the current player sees a `relation` field on visible objects. Only `enemy` confirms hostility. The reader checks the build-specific diplomacy layout and preserves `unknown` for inconclusive evidence. A contact event alone carries no hostility or command authority.
++
+ The repository [strategy skill](../.agents/skills/ra2-strategy/SKILL.md) and [battle-control skill](../.agents/skills/ra2-battle-control/SKILL.md) separate strategy (objectives, priorities and remembered intelligence) from battle control (player operations, bounded monitoring and effect confirmation). Both run through one command writer; this is not a pair of competing camera loops.
+ 
+ Autonomous agent play requires the model to choose production, placement, scouting and combat actions from current player-visible observations. Skills do not invoke fixed-strategy executors or multi-building waits. Immediate sequential batches execute decisions already made; read-only monitoring and recording do not make tactical decisions. Existing scripted baselines in `.agents/skills/ra2-battle-control/scripts/strategies/` are historical comparison tools and do not establish pure-agent performance.
 diff --git a/scripts/vm/buildV86.mts b/scripts/vm/buildV86.mts
 index 91c9fd5..507d69e 100644
 --- a/scripts/vm/buildV86.mts
@@ -361,8 +370,37 @@ index eea48a9..f9ca0b6 100644
    const speed = source.game.defaultGameSpeed;
    if (speed === undefined) return source;
    const path = gameResolutionIni(source.game.id);
+diff --git a/src/games/ra2/control.ts b/src/games/ra2/control.ts
+index ae95b06..cbac76b 100644
+--- a/src/games/ra2/control.ts
++++ b/src/games/ra2/control.ts
+@@ -7,6 +7,24 @@ export const RA2_CONTROL_PROFILE: NativeControlProfile = {
+   frame: 0xa40d2c,
+   localHouse: 0xa35db4,
+   houseIndex: 0x30,
++  // RA2 1.006 reads its own alliance mask in IsAlliedWith. The house type and
++  // MultiplayPassive load are independently checked (the INI assignment is at 4F9786).
++  diplomacy: {
++    houseType: 0x34,
++    passive: 0x1a6,
++    allies: 0x5674,
++    evidence: {
++      address: 0x4e5500,
++      bytes: [
++        0x8b, 0xc1, 0x8b, 0x4c, 0x24, 0x04, 0x3b, 0x48, 0x30, 0x75, 0x05, 0xb0, 0x01, 0xc2, 0x04, 0x00, 0x83, 0xf9,
++        0xff, 0x74, 0x18, 0x8b, 0x80, 0x74, 0x56, 0x00, 0x00, 0xba, 0x01, 0x00, 0x00, 0x00, 0xd3, 0xe2, 0x23, 0xc2,
++      ],
++    },
++    typeEvidence: {
++      address: 0x43cb9f,
++      bytes: [0x8b, 0x42, 0x34, 0x8a, 0x88, 0xa6, 0x01, 0x00, 0x00, 0x84, 0xc9, 0x75, 0x3a],
++    },
++  },
+   // Native logic-loop completion: local win/loss globals, captured before House teardown.
+   battleResult: {
+     win: 0xa35db1,
 diff --git a/src/games/shared/nativeControl.ts b/src/games/shared/nativeControl.ts
-index 4b19fda..d97ff62 100644
+index 4b19fda..64ecc84 100644
 --- a/src/games/shared/nativeControl.ts
 +++ b/src/games/shared/nativeControl.ts
 @@ -1,3 +1,4 @@
@@ -370,23 +408,30 @@ index 4b19fda..d97ff62 100644
  import type { GuestMemory } from '../../vm86/win32';
  import type { BattleEntity, BattleObservation } from '@ra2vm/control/contracts';
  import type { GameControl } from '../control';
-@@ -19,6 +20,7 @@ export interface NativeControlProfile {
+@@ -19,6 +20,13 @@ export interface NativeControlProfile {
    frame: number;
    localHouse: number;
    houseIndex: number;
-+  diplomacy?: { houseType: number; passive: number; allies: number; evidence: { address: number; bytes: readonly number[] } };
++  diplomacy?: {
++    houseType: number;
++    passive: number;
++    allies: number;
++    evidence: { address: number; bytes: readonly number[] };
++    typeEvidence?: { address: number; bytes: readonly number[] };
++  };
    cash: number;
    battleResult?: NativeBattleResultProfile;
    foundation?: {
-@@ -103,6 +105,7 @@ export function createNativeControl(
+@@ -103,6 +111,8 @@ export function createNativeControl(
      profile.viewport.position,
      profile.viewport.floor,
      ...(profile.battleResult ? [profile.battleResult.terminal, ...profile.battleResult.evidence] : []),
 +    ...(profile.diplomacy ? [profile.diplomacy.evidence] : []),
++    ...(profile.diplomacy?.typeEvidence ? [profile.diplomacy.typeEvidence] : []),
      ...(profile.foundation ? [profile.foundation.widthEvidence, profile.foundation.heightEvidence] : []),
      ...(profile.supportPowers
        ? [
-@@ -239,6 +242,7 @@ export function createNativeControl(
+@@ -239,6 +249,7 @@ export function createNativeControl(
      poll();
      const view = nativeViewport(memory, profile.viewport);
      const entities: BattleEntity[] = [];
@@ -394,7 +439,7 @@ index 4b19fda..d97ff62 100644
      for (const array of profile.arrays) {
        const vector = u32(array.address + 4),
          count = u32(array.address + 16);
-@@ -258,15 +262,38 @@ export function createNativeControl(
+@@ -258,15 +269,38 @@ export function createNativeControl(
            y = u32(object + profile.location + 4) | 0,
            z = u32(object + profile.location + 8) | 0;
          const screen = view.visible(object, { x, y, z }, owner === house, u32(house + profile.houseIndex));
@@ -434,7 +479,7 @@ index 4b19fda..d97ff62 100644
            ...(owner === house ? { health, mission: u32(object + profile.mission) | 0 } : {}),
            position: { x, y, z },
            screen,
-@@ -303,6 +330,11 @@ export function createNativeControl(
+@@ -303,6 +337,11 @@ export function createNativeControl(
        viewport: view.viewport,
        production,
        entities,
@@ -446,7 +491,7 @@ index 4b19fda..d97ff62 100644
        sidebarTab: u32(profile.sidebar.instance + profile.sidebar.activeTab),
        ...(profile.supportPowers
          ? (() => {
-@@ -377,6 +409,7 @@ export function createNativeControl(
+@@ -377,6 +416,7 @@ export function createNativeControl(
      'camera',
      'move',
      'attack',
@@ -454,7 +499,7 @@ index 4b19fda..d97ff62 100644
      'attack-move',
      'stop',
      'guard',
-@@ -575,13 +608,14 @@ export function createNativeControl(
+@@ -575,13 +615,14 @@ export function createNativeControl(
            }
          }
          target(4, entity);
@@ -471,7 +516,7 @@ index 4b19fda..d97ff62 100644
            target(12, enemy);
            destination(enemy.cell, enemy.position.z);
          }
-@@ -591,7 +625,7 @@ export function createNativeControl(
+@@ -591,7 +632,7 @@ export function createNativeControl(
              throw new Error('Destination is outside the map');
            destination(cell);
          }
@@ -650,18 +695,19 @@ index a9687cb..ee8392b 100644
      const original =
        '[Options]\r\nGameSpeed=2\r\ngamespeed=3\r\n;\xff\r\n[Skirmish]\r\nGameSpeed=1\r\n[LAN]\r\nGameSpeed=4\r\n';
 diff --git a/tests/basic/nativeControl.test.ts b/tests/basic/nativeControl.test.ts
-index 3328b08..5ca3ee7 100644
+index 3328b08..59851f3 100644
 --- a/tests/basic/nativeControl.test.ts
 +++ b/tests/basic/nativeControl.test.ts
-@@ -10,6 +10,7 @@ describe.each([RA2_CONTROL_PROFILE, YR_CONTROL_PROFILE])('$game native control',
+@@ -10,6 +10,8 @@ describe.each([RA2_CONTROL_PROFILE, YR_CONTROL_PROFILE])('$game native control',
      const memory = createGuestMemory();
      for (const e of [
        profile.hook,
 +      ...(profile.diplomacy ? [profile.diplomacy.evidence] : []),
++      ...(profile.diplomacy?.typeEvidence ? [profile.diplomacy.typeEvidence] : []),
        profile.sidebar.constructor,
        profile.sidebar.action,
        profile.sidebar.setTab,
-@@ -73,6 +74,71 @@ describe.each([RA2_CONTROL_PROFILE, YR_CONTROL_PROFILE])('$game native control',
+@@ -73,6 +75,77 @@ describe.each([RA2_CONTROL_PROFILE, YR_CONTROL_PROFILE])('$game native control',
      return { memory, control, state, box: 0x80100, unit, house, tactical, cell };
    }
  
@@ -717,7 +763,8 @@ index 3328b08..5ca3ee7 100644
 +    writeU32(memory, other + profile.houseIndex, 2);
 +    const relation = () => (control.request('observe', undefined) as BattleObservation).entities[0]?.relation;
 +    expect(relation()).toBe('unknown');
-+    if (!profile.diplomacy) return;
++    expect(profile.diplomacy).toBeDefined();
++    if (!profile.diplomacy) throw new Error('Missing verified diplomacy layout');
 +    const d = profile.diplomacy;
 +    writeU32(memory, other + d.houseType, country);
 +    memory.write_memory([1], country + d.passive);
@@ -726,6 +773,11 @@ index 3328b08..5ca3ee7 100644
 +    expect(relation()).toBe('enemy');
 +    writeU32(memory, house + d.allies, 1 << 2);
 +    expect(relation()).toBe('ally');
++    writeU32(memory, house + d.allies, 0);
++    expect(relation()).toBe('enemy');
++    writeU32(memory, other + profile.houseIndex, 32);
++    expect(relation()).toBe('unknown');
++    writeU32(memory, other + profile.houseIndex, 2);
 +    memory.write_memory([2], country + d.passive);
 +    expect(relation()).toBe('unknown');
 +  });
@@ -733,11 +785,12 @@ index 3328b08..5ca3ee7 100644
    it('publishes a bounded group table only after every member passes current-view validation', () => {
      const { memory, control, state, unit, box } = fixture();
      const request = { sessionId: state.sessionId, observedFrame: state.frame, commandId: 'group', action: 'guard' };
-@@ -145,6 +211,7 @@ describe.each([RA2_CONTROL_PROFILE, YR_CONTROL_PROFILE])('$game native control',
+@@ -145,6 +218,8 @@ describe.each([RA2_CONTROL_PROFILE, YR_CONTROL_PROFILE])('$game native control',
      expect(memory.bytes.some(Boolean)).toBe(false);
      const evidence = [
        profile.hook,
 +      ...(profile.diplomacy ? [profile.diplomacy.evidence] : []),
++      ...(profile.diplomacy?.typeEvidence ? [profile.diplomacy.typeEvidence] : []),
        profile.sidebar.constructor,
        profile.sidebar.action,
        profile.sidebar.setTab,

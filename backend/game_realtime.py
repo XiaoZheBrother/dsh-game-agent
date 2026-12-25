@@ -455,6 +455,14 @@ class Runtime:
                     and not self._follows(job, earlier)):
                 return "reaction already submitted: " + earlier.key
 
+    def _camera_change(self, job, sample):
+        # The adapter can see interactive targeting before our regular sampler.
+        busy = getattr(self.driver, "camera_busy", None)
+        if sample.world.get("terminal") or (busy and busy(sample.world)):
+            return "camera no longer available"
+        if sample.world.get("viewport") != job.origin.world.get("viewport"):
+            return "camera has moved"
+
     def interruption(self, job):
         """An actor can withdraw unsubmitted work on events of its own choosing."""
         if job.withdrawn:
@@ -465,8 +473,8 @@ class Runtime:
                     j.registered > job.registered and not j.request.get("when") for j in self.pending
                 ):
                     return "camera yielded to a new order"
-                if self.latest.world.get("viewport") != job.origin.world.get("viewport"):
-                    return "camera has moved"
+                if reason := self._camera_change(job, self.latest):
+                    return reason
         if job.clearance:
             with self.cv:
                 if reason := job.clearance():
@@ -601,7 +609,8 @@ class Runtime:
 
             # A direct order can see a roster break while the first grant
             # is still being prepared. Record that edge even with no leases.
-            if self.delegation:
+            auto_pan = job.key.startswith("view/auto/")
+            if self.delegation or auto_pan:
                 def check_sample(current):
                     with self.cv:
                         if self.end.is_set() or self.active is not job or current.session != job.origin.session:
@@ -609,7 +618,14 @@ class Runtime:
                         # A read can contain a real termination edge even
                         # after the sampler advanced or a direct order won.
                         superseded = current.tick < self.latest.tick
-                        end = self.delegation.preflight(job, latest if superseded else self.latest, current)
+                        end = None
+                        if self.delegation:
+                            end = self.delegation.preflight(job, latest if superseded else self.latest, current)
+                        if auto_pan:
+                            # This check is scoped by the internal job ID. It must
+                            # never turn a manual camera command into an auto-pan.
+                            return (end or self._camera_change(job, current)
+                                    or ("preflight observation superseded" if superseded else self.interruption(job)))
                         if not job.clearance:
                             return job.withdrawn or end
                         return job.withdrawn or end or (

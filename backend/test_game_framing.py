@@ -164,3 +164,49 @@ def test_projection_and_inversion_use_playfield_not_sidebar():
     v = world()
     v["entities"] = {r["id"]: r for r in v["entities"]}
     assert ra2_framing.scene(v).opposing[0].uid == "them"
+
+
+def _native_scene(rt, latest):
+    from unittest.mock import Mock
+    from ra2_realtime import Ra2
+
+    driver = rt.driver
+    driver.check = Mock()
+    driver.check.read.return_value = latest
+    driver.writer = Mock()
+    driver.writer.call.return_value = {"status": "submitted"}
+    driver.execute_until = Ra2.execute_until.__get__(driver)
+    return driver
+
+
+def test_camera_yields_to_last_native_view_even_before_next_sample():
+    for change in ({"viewport": dict(world()["viewport"], x=333)}, {"targetingPower": "select"}, {"terminal": True}):
+        rt, _focus, _loop, _tick = setup()
+        job = rt.pending[0]
+        driver = _native_scene(rt, dict(world(), frame=141, **change))
+        assert rt.execute_one()
+        driver.writer.call.assert_not_called()
+        assert job.receipt["status"] == "not-sent" and job.receipt["checkedFrame"] == 141
+
+
+def test_camera_yields_to_interactive_mode_and_end_in_sampler():
+    for change in ({"targetingPower": "select"}, {"terminal": True}):
+        rt, _focus, _loop, _tick = setup()
+        job = rt.pending[0]
+        rt.latest = Sample("a", 141, dict(world(), **change), clock=1.41)
+        rt.execute_one()
+        assert not rt.driver.sent
+        assert job.receipt["status"] == "not-sent"
+
+
+def test_camera_native_preflight_keeps_valid_pan_and_manual_commands():
+    for manual in (False, True):
+        rt, _focus, loop, _tick = setup()
+        v = dict(world(), frame=141)
+        if manual:
+            v["viewport"]["x"] += 500
+            loop.issue({"steps": [{"method": "look", "params": {"cell": {"x": 37, "y": 18}}}]}, rt.latest)
+        driver = _native_scene(rt, v)
+        assert rt.execute_one()
+        driver.writer.call.assert_called_once()
+        assert driver.writer.call.call_args.args[1] == "pan"

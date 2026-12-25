@@ -464,6 +464,10 @@ class Ra2:
     positions = staticmethod(ra2_travel.positions)
     distance_to = staticmethod(ra2_travel.distance_to)
 
+    @staticmethod
+    def camera_busy(view):
+        return bool(view.get("targetingPower"))
+
     def focus(self, ids, view):
         return geometry(ids, view, getattr(self, "player_ui", False))
 
