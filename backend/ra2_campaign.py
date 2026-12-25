@@ -463,6 +463,22 @@ def study_observations(_role, packet):
     """Visible same-object facts, with no tactical inference or hidden units."""
     now = packet.get("now") or {}
     facts = {}
+    # Follow the same player's visible balance, supply and busy lanes. A balance
+    # change alone cannot be attributed to a delivery, an order or a kill.
+    player = now.get("player")
+    desk = packet.get("operations") or {}
+    supply = desk.get("supply")
+    if type(player) is int and isinstance(supply, dict) and type(now.get("cash")) in (int, float):
+        state = {k: supply[k] for k in ("capacity", "links", "riseCount", "windowFlow") if k in supply}
+        state["cash"] = now["cash"]
+        lanes = desk.get("lanes")
+        if isinstance(lanes, dict):
+            state["jobs"] = {
+                lane: row["active"] if "active" in row else []
+                for lane, row in lanes.items()
+                if isinstance(row, dict) and ("active" in row or "idleSec" in row)
+            }
+        facts["@supply"] = {str(player): state}
     for group, size in (("mine", 7), ("inViewOthers", 6)):
         for row in now.get(group) or ():
             if not isinstance(row, (tuple, list)) or len(row) < size:
@@ -474,6 +490,10 @@ def study_observations(_role, packet):
                 if type(row[4]) not in (int, float):
                     continue
                 item = {"relation":"own", "hp":row[4]}
+                if all(type(v) in (int, float) for v in row[2:4]):
+                    positions = facts.setdefault("@position:" + kind, {})
+                    if len(positions) < 12:
+                        positions[str(uid)] = dict(item, x=row[2], y=row[3])
             else:
                 if row[3] in (None, "unknown", "") or row[2] is None:
                     continue

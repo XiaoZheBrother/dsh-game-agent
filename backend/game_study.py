@@ -120,15 +120,24 @@ def compile_pack(pack):
             and _url(src["url"])
         )
     _check(isinstance(pack["stages"], list) and 0 < len(pack["stages"]) <= 100)
-    rows, signatures, common, stages = {}, set(), set(), {"shared"}
+    rows, signatures, stages = {}, set(), {"shared"}
+    # Later material can follow a chapter's original subjects without rewriting
+    # any existing card or its review history. No chains between supplements.
+    _check(isinstance(pack["common"], list))
+    common = {
+        c["key"] for c in pack["common"]
+        if isinstance(c, dict) and _id(c.get("key")) and "topics" not in c
+    }
 
     def add(stage, cards, binding):
         _check(isinstance(cards, list) and len(cards) <= 60)
         for c in cards:
-            _check(
-                _text_card(c)
-                and set(c) == {"key", "roles", "when", "claim", "expect", "priority", "watch", "sources"}
-            )
+            _check(_text_card(c))
+            fields = {"key", "roles", "when", "claim", "expect", "priority", "watch", "sources"}
+            if "topics" in c:
+                _check(stage == "shared" and _ids(c["topics"], 35) and set(c["topics"]) <= common)
+                fields.add("topics")
+            _check(set(c) == fields)
             _check(_id(c["key"]) and _ids(c["roles"], 10) and "speaker" not in c["roles"])
             _check(_ids(c["sources"], 6) and set(c["sources"]) <= sources.keys())
             _check(
@@ -138,8 +147,6 @@ def compile_pack(pack):
             )
             key = f"brief.{pack['edition']}.{stage}.{c['key']}"
             _check(key not in rows and len(key) <= 64, "Duplicate or long study key")
-            if stage == "shared":
-                common.add(c["key"])
             origin = dict(
                 type="external-reading",
                 key=key,
@@ -150,6 +157,8 @@ def compile_pack(pack):
                 watch=c["watch"],
                 **binding,
             )
+            if "topics" in c:
+                origin["topics"] = c["topics"]
             card = {k: c[k] for k in ("priority", "claim", "when", "expect")}
             # Legacy readers match any tag and do not know this namespace.
             # This material is retrievable only via the public briefing index.
@@ -278,7 +287,13 @@ def prepare(database, game, brief, *, required=False):
     if entry:
         chapter, meta = entry
         names = [k for k in active if k.startswith(chapter + ".")]
-        names.extend(chapter.rsplit(".", 1)[0] + ".shared." + k for k in meta["use"])
+        shared = chapter.rsplit(".", 1)[0] + ".shared."
+        names.extend(shared + k for k in meta["use"])
+        subjects = set(meta["use"])
+        names.extend(
+            key for key, row in active.items()
+            if key.startswith(shared) and subjects.intersection(row["card"]["origin"].get("topics", ()))
+        )
         return Study(game, meta, {k: active[k] for k in names if k in active})
     if required:
         raise ValueError(
@@ -298,13 +313,14 @@ class Study:
             self.rows.append(
                 dict(
                     key=key,
-                    kind="机制" if o["stage"] == "shared" else "关卡",
+                    kind="进阶" if "topics" in o else ("机制" if o["stage"] == "shared" else "关卡"),
                     status=item["verdict"],
                     version=item["source"],
                     sources=o["sources"],
                     checked=o["checked"],
                     roles=o["roles"],
                     watch=o["watch"],
+                    **({"topics": o["topics"]} if "topics" in o else {}),
                     **{k: c[k] for k in ("when", "claim", "expect", "priority")},
                 )
             )
@@ -324,11 +340,15 @@ class Study:
         if first:
             choices.remove(first)
             choices.insert(0, first)
+        supplements = 0
         for r in choices:
+            if "topics" in r and supplements >= 2:
+                continue
             line = f"〔{r['kind']}〕{r['when']}：{r['claim']}"
             if line in result.values() or len(line) + 1 > budget:
                 continue
             result[r["key"]] = line
+            supplements += int("topics" in r)
             budget -= len(line) + 1
             if len(result) >= 6:
                 break
@@ -388,7 +408,7 @@ class Study:
             r
             for r in self.rows
             if q.casefold().strip()
-            in " ".join([r["key"], r["when"], r["claim"], r["expect"], *r["watch"]]).casefold()
+            in " ".join([r["key"], r["when"], r["claim"], r["expect"], *r["watch"], *r.get("topics", ())]).casefold()
         ]
         offset = (page - 1) * PAGE_SIZE
         out.update(items=rows[offset : offset + PAGE_SIZE], more=len(rows) > offset + PAGE_SIZE)

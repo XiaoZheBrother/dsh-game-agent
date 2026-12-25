@@ -64,6 +64,92 @@ def db(tmp_path):
     return f
 
 
+def test_later_shared_reading_is_scoped_revisable_and_not_an_order(db):
+    old = pack()
+    assert study.import_pack(db, old) == 4
+    extended = pack()
+    extra = tip("fuel", ["base"], "check fuel cost", "@supply", 97)
+    extra["topics"] = ["service"]
+    extended["common"].append(extra)
+    assert study.import_pack(db, extended) == 1
+    assert study.import_pack(db, extended) == 0
+    key = "brief.day.shared.fuel"
+    assert key not in study.prepare(db, "station", B).active
+    opening = study.prepare(db, "station", A)
+    assert "check fuel cost" in opening.opening("base")
+    assert "check fuel cost" not in opening.opening("front")
+    assert not opening.opening("speaker")
+    assert not GameExperience(db).recall("station", ["service", "fuel"])
+    assert not opening.lookup({"query": "fuel"})["instruction"]
+    assert opening.lookup({"query": "fuel"})["items"][0]["topics"] == ["service"]
+    original = opening.active[key]["card"]["origin"]
+    for session, verdict in [("first", "keep"), ("later", "revise"), ("last", "retire")]:
+        s = study.prepare(db, "station", A)
+        assert s.active[key]["card"]["origin"] == original
+        if verdict == "retire":
+            assert "try smaller trains" in s.opening("base")
+        engine = Principles(db, "station", session, (), lambda *_: (None, {}), study=s, observe=study_observations)
+        for tick, owner, cash in [(4, 0, 10), (5, 1, 100), (6, 0, 10), (7, 0, 30)]:
+            pkt = {"now": {"cash": cash, "player": owner}, "operations": {"supply": {"capacity": True}}}
+            engine.attach("base", NS(session=session, tick=tick, world={}), pkt)
+            if tick < 7:
+                assert not engine.prompt()
+        assert key in engine.prompt()
+        change = dict(key=key, frames=[6, 7], reason="cost changed", verdict=verdict,
+                      when="on a route", claim="try smaller trains", expect="lower cost")
+        result = dict(sessionId=session, source="native-game-loop", frame=9, outcome="victory")
+        applied = engine.finish(result, {"principleReviews": [change]}, "evidence")
+        assert applied[0]["applied"]
+    assert study.import_pack(db, extended) == 0
+    assert key not in study.prepare(db, "station", A).active
+    assert opening.active[key]["verdict"] == "candidate"
+    assert study.import_pack(db, old) == 0
+
+
+@pytest.mark.parametrize("bad", [[], ["service", "service"], ["unknown"], ["fuel"], "service"])
+def test_bad_supplement_cannot_modify_chapters(db, bad):
+    v = pack()
+    v["common"].append(dict(tip("fuel", ["base"], "fuel"), topics=bad))
+    with pytest.raises(ValueError):
+        study.import_pack(db, v)
+    v = pack()
+    v["stages"][1]["cards"][0]["topics"] = ["service"]
+    with pytest.raises(ValueError):
+        study.import_pack(db, v)
+    assert study.prepare(db, "station", A) is None
+
+
+def test_more_reading_leaves_room_for_the_chapter_and_cannot_cross_editions(db):
+    value = pack()
+    for i in range(5):
+        value["common"].append(dict(tip(f"fuel{i}", ["base"], f"option {i}", priority=100),
+                                    topics=["service"]))
+    other = pack()
+    other["edition"] = "night"
+    for s in other["stages"]:
+        s["match"] = study.anchor("Night timetable. The next train is on platform " + s["id"])
+    study.import_pack(db, value)
+    study.import_pack(db, other)
+    s = study.prepare(db, "station", A)
+    assert s.selected("base")[0].startswith("〔关卡〕")
+    assert sum("option" in x for x in s.selected("base")) == 2
+    assert len(s.lookup({"query": "service", "page": 2})["items"]) == 2
+    second = study.prepare(db, "station", "Night timetable. The next train is on platform one")
+    assert not any("topics" in row for row in second.rows)
+
+
+def test_fact_projection_uses_only_visible_lane_and_owned_position_changes():
+    pkt = {"now": {"player": 0, "cash": 90, "mine": [[1, "T", 2, 3, 5, "moving", 0]],
+                   "inViewOthers": [[2, "T", 1, "enemy", 3, 8]]},
+           "operations": {"supply": {"capacity": True}, "lanes": {
+               "a": {"idleSec": 7}, "b": {"active": ["T"]}, "c": {}}}}
+    seen = study_observations("front", pkt)
+    assert seen["@supply"]["0"]["jobs"] == {"a": [], "b": ["T"]}
+    assert seen["@position:T"] == {"1": {"relation": "own", "hp": 5, "x": 2, "y": 3}}
+    pkt["now"]["player"] = None
+    assert "@supply" not in study_observations("front", pkt)
+
+
 def test_before_start_no_network_no_actions_and_no_prior_leak(db, tmp_path):
     assert study.import_pack(db, pack()) == 4
     assert study.import_pack(db, pack()) == 0
