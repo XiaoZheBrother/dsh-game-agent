@@ -1,6 +1,6 @@
 {
-  "name": "dsh-game-agent",
-  "version": "0.1.0-alpha.7",
+  "name": "@xiaozhebrother/dsh-game-agent",
+  "version": "0.1.0-alpha.8",
   "description": "让你的大肥鱼 / Agent 通过工具自主玩游戏、接受观众指令并复盘经验；当前适配修改版红警 2 网页接口。",
   "type": "module",
   "main": "index.js",
@@ -35,7 +35,7 @@
   },
   "peerDependencies": {
     "@deepseek-ai/schemastery": "^3.18.4",
-    "dsh-live-studio": "^0.2.0-alpha.6"
+    "@xiaozhebrother/dsh-live-studio": "^0.2.0-alpha.7"
   },
   "dsh": {
     "bundle": {
@@ -51,10 +51,13 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/XiaoZheBrother/dsh-game-agent.git"
+    "url": "git+https://github.com/XiaoZheBrother/dsh-game-agent.git"
   },
   "homepage": "https://github.com/XiaoZheBrother/dsh-game-agent#readme",
   "bugs": {
     "url": "https://github.com/XiaoZheBrother/dsh-game-agent/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

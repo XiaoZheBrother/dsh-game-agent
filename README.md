@@ -4,7 +4,9 @@
 
 [五角色协作](docs/agent-guide.md#五角色协作) · [游戏适配器](adapters/ra2/README.md) · [配置与控制台](docs/agent-guide.md) · [文档索引](llms.txt) · [授权与致谢](NOTICE.md)
 
-[下载 v0.1.0-alpha.7](https://github.com/XiaoZheBrother/dsh-game-agent/releases/tag/v0.1.0-alpha.7)。战役和遭遇战现在共用[同一个入口](docs/agent-guide.md#控制台战役和遭遇战)。可以先读有来源的攻略、回看上次的路线，再根据现场决定怎么打。自动导播在空闲时跟进交火，可接管或关闭。
+[npm 0.1.0-alpha.8](https://www.npmjs.com/package/@xiaozhebrother/dsh-game-agent)。战役和遭遇战现在共用[同一个入口](docs/agent-guide.md#控制台战役和遭遇战)。可以先读有来源的攻略、回看上次的路线，再根据现场决定怎么打。自动导播在空闲时跟进交火，可接管或关闭。
+
+> 从旧版迁移时，先等任务结束，停用并移除同一 profile 中的无作用域旧包。沿用原来的 `DSH_HOME` 和数据目录，避免重复加载。
 
 ![此前实测的尤里的复仇战场](docs/screenshots/ra2-match.jpg)
 
@@ -12,11 +14,11 @@
 
 ## 先启动一局
 
-1. 准备 DeepSeek Harness（DSH）、Node.js 22.19+、Python 3.11+。下载[配套直播工作室](https://github.com/XiaoZheBrother/dsh-live-studio/releases/tag/v0.2.0-alpha.6)和[游戏插件](https://github.com/XiaoZheBrother/dsh-game-agent/releases/tag/v0.1.0-alpha.7)，把文件路径换成实际下载位置。两个插件装到同一个 `DSH_HOME` 和 profile，装好[直播插件的 Python 依赖](https://github.com/XiaoZheBrother/dsh-live-studio#本地安装与配置)。
+1. 准备 DeepSeek Harness（DSH）、Node.js 22.19+、Python 3.11+。先装直播工作室，再装游戏插件。两个插件装到同一个 `DSH_HOME` 和 profile，装好[直播插件的 Python 依赖](https://github.com/XiaoZheBrother/dsh-live-studio#本地安装与配置)。
 
    ```powershell
-   dsh plugin --profile web add "C:/Downloads/dsh-live-studio-0.2.0-alpha.6.tgz"
-   dsh plugin --profile web add "C:/Downloads/dsh-game-agent-0.1.0-alpha.7.tgz"
+   dsh plugin --profile web add "@xiaozhebrother/dsh-live-studio@0.2.0-alpha.7"
+   dsh plugin --profile web add "@xiaozhebrother/dsh-game-agent@0.1.0-alpha.8"
    ```
 
 2. 按[适配器说明](adapters/ra2/README.md)构建网页客户端并导入自己的游戏资源。`gameSkill` 指向含 `scripts/ra2ctl.mts` 和 `node_modules/tsx` 的目录。

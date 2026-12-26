@@ -1,6 +1,6 @@
 import z from '@deepseek-ai/schemastery'
 import { fileURLToPath } from 'node:url'
-import { mountService } from 'dsh-live-studio/launcher.mjs'
+import { mountService } from '@xiaozhebrother/dsh-live-studio/launcher.mjs'
 export const name='dsh-game-agent'
 export const inject=['connection','webServer']
 export const Config=z.object({enabled:z.boolean().default(false),home:z.string().default(''),
