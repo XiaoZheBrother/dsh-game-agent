@@ -82,7 +82,7 @@ python backend/ra2_play.py --mode campaign --skill "D:/my-ra2/.agents/skills/ra2
 
 持续任务可在一份 `scope.actions` 中明确开放多项局部操作，具体允许哪些由角色选择。可选的 `area: {center, radius}` 限定本次发令时的成员、目标和落点，无法保证单位后续寻路。指定 `when.reconsiderOn: ["damage"]` 后，即使没有可见目标，副官也能在已有权限内考虑非攻击动作，仍可不下令或交还。使用 `mode: "available"` 时可另选 `eventMembers: "affected"` 仅指挥当次受影响的队员。
 
-新增单位默认不接管。已有编队可显式使用 `includeNew: {types, center, radius, limit}` 接收登记后首次出现的匹配成员，并可订阅 `joined`。总人数上限含原名单，名额用完不会因减员重置。最后一名失控时任务终止。若只需要等待后续新编队，仍使用原有的一次性 `reinforcements`。这两种权限都要由角色自行发起。
+新增单位默认不接管。已有编队可显式使用 `includeNew: {types, center, radius, limit}` 接收登记后首次出现的匹配成员，并可订阅 `joined`。首次出现时须符合授权条件，执行前的检查可以排除成员，只有正式采样能纳入成员。`limit` 是累计新增名额，减员不补回，原名单加名额最多 64 人。现有队员（含已接管的增援）全部失控时任务终止。若只需要等待后续新编队，仍使用原有的一次性 `reinforcements`。这两种权限都要由角色自行发起。
 
 在上述多角色、事件驱动、本地建议模式下加 `--local-delegation`，只开放工具。开局没有任何授权。操作者自行决定是否在答复的 `delegate` 数组中提供授权名、触发条件、选项、时限和次数。本地模型只能择一、放弃或交回。用 `revoke` 指定授权名可撤回尚未提交的操作。
 
@@ -104,6 +104,13 @@ python backend/ra2_play.py --mode campaign --skill "D:/my-ra2/.agents/skills/ra2
 - `local-advice.jsonl` 的 `shadow` 记录只读建议、参数和当时公开状态的核对结果，不进入操作队列。局后 `应变复盘证据.json` 按同一对象对齐建议、操作者输入、提交回执和离开名册的时间。没有新命令可能是继续原计划，不能据此推断阵亡或本可获救。
 - 操作者能从 `localControl.paceMs` 看到本局各阶段的耗时和样本数。用操作编号关联 `team-effects.jsonl` 中同一对象的前后状态与 `game-checks.jsonl` 中预期的核验结果。回执只确认提交，失去视野或后续换令时不能据此判定效果。
 - 启用 `--local-experience` 并用 `--local-model-id` 标明实际使用的本地模型和量化版本，才能跨局保留协作经验。操作者可在局后用 `teamwork` 留下判断。同一游戏、模式和模型组合下，后续对局可按 `topic=cooperation` 查阅带来源的记录。历史判断仅供参考，每局都需要重新授权。
+
+### 预案与分阶段授权
+
+以下能力已在 GitHub 主分支提供。开启上述局内授权后，角色可在 `tasks` 中按需要选择两种方式。
+
+- **有先后顺序的操作**用 `sequence`。例如先移动，观察到指定成员抵达后再执行下一步。任务提供 `id`、`intent`、`durationMs`（或 `lifetime: "session"`）和 `sequence`。每段要有唯一的 `name`、可观察的 `expect` 和核对时限 `checkMs`。`do` 直接执行一次，`options` 或 `scope` 交由副官选择，三者选一。只有提交之后的新观察符合预期才会继续。失败或超时会停下，进度见 `localControl.active[].sequenceState`。同一 ID 可整体替换，也可以用 `revoke` 收回。预案只绑定登记时的成员。
+- **同一任务因情况变化而调整权限**用 `phases`。在持续的 `opportunity` 任务中给出 `scope.actions`，每个阶段声明唯一的 `name`、可观测的 `test` 和允许的 `actions` 子集。条件未知、同时命中多个阶段或没有命中时都不发令，空动作列表表示观察。阶段不扩大原有成员和操作范围。
 
 ### 供给、复核与任务分权
 

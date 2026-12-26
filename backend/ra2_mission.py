@@ -27,7 +27,7 @@ HELP = (
     "scope.eventMembers 可填 affected（仅 mode:available），有成员事件时只操作当次受影响者。"
     "可选 scope.area:{center:{x,y},radius} 限制执行者、目的地和选中的目标位置；不约束游戏自行寻路。"
     "可选 scope.includeNew:{types,center,radius,limit}，在 available 的原名单上持续接管符合条件的新增成员。"
-    "只认登记后首次出现的成员，累计最多 limit 名，退出不补回。原队无人时终止。也可在 reconsiderOn 加 joined 让副官判断新成员。"
+    "只认登记后首次出现且满足授权条件的成员，累计最多 limit 名，退出不补回。现有队员（含已接管的增援）全部失控时终止。也可在 reconsiderOn 加 joined 让副官判断新成员。"
     "只认当前能确认的可见敌人。半径约束每次点选，不保证游戏寻路或追击范围。"
     "\n可选：group 加 minMembers:正整数，减员后原成员仍够数才延续，仍需余部全体可见；不足则交还。"
     "opportunity 可加 scope.escort:{peers:[另组己方ID],maxGap, resumeGap?,apartActions?,rally?}。"

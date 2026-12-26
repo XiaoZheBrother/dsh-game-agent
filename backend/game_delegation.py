@@ -234,17 +234,13 @@ class Delegation:
             prior = {}
             for p in self.active.values():
                 if intake := self._intake(p):
-                    if "phases" in p.spec:
-                        # A first sighting while the owner has closed intake
-                        # cannot acquire rights from a subsequent open sampler.
-                        phase = game_task_rules.current_phase(p.spec, self.rt.driver, sample)
-                        gate = p.spec["when"].get("test")
-                        if (not phase or not phase["actions"] or
-                                gate and not game_conditions.matches(gate, self.rt.driver.facts(sample))):
-                            for uid in ids:
-                                seen = intake.admitted.get(uid) or self.registry.unconfirmed.get(uid)
-                                if seen and sample.tick <= seen.tick:
-                                    intake.excluded_at_birth.add(uid)
+                    # A native read may arrive before or after the sampler.
+                    # Test the actual first sighting, even for unphased grants.
+                    if not self._condition(p, sample, observed_phase=True):
+                        for uid in ids:
+                            seen = intake.admitted.get(uid) or self.registry.unconfirmed.get(uid)
+                            if seen and sample.tick <= seen.tick:
+                                intake.excluded_at_birth.add(uid)
                     pending = self.adapter.member_handles(p.bindings[0])
                     lost = intake.conflicts(pending, p.admitted, sample.tick, ids, describe,
                                             self.adapter.formation_distance)
@@ -636,10 +632,12 @@ class Delegation:
             self.rt.cancel(keys, "direct-order")
         self._retire_intakes(claims)
 
-    def _condition(self, p, sample):
+    def _condition(self, p, sample, *, observed_phase=False):
         rule = p.spec["when"]
-        if "phases" in p.spec and (not p.phase or not p.phase["actions"]):
-            return False
+        if "phases" in p.spec:
+            phase = game_task_rules.current_phase(p.spec, self.rt.driver, sample) if observed_phase else p.phase
+            if not phase or not phase["actions"]:
+                return False
         return "test" not in rule or game_conditions.matches(rule["test"], self.rt.driver.facts(sample))
 
     def _stage_check(self, p, sample):

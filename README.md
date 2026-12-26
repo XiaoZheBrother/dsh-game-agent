@@ -27,6 +27,8 @@
 
 ## 看她怎么做决定
 
+GitHub 主分支增加了[逐段核验的预案与分阶段授权](docs/agent-guide.md#预案与分阶段授权)。录制时，自动导播能按实际播报跟随解说对象，临时操作定位不会取消跟拍。以上改动尚未包含在上面的 npm 安装包中。
+
 - 录制单局用 `python backend/ra2_play.py --help` 查看参数。`--crew` 分工，`--event-driven` 按事件唤醒，`--no-auto-camera` 关闭导播。副手只在明确授权范围内操作，护航和增援可分别委托。
 - 观众的游戏指令与聊天分开处理。语音就绪时会再次核对对局进度。直播素材地址为 `http://127.0.0.1:3098/?view=stream&audio=direct&layout=game`，加 `&hud=off` 可放大角色并隐藏账本。
 - 每步保留决策与回执。例如选了生产设施后，可对照新兵实际出现的位置。运行 `python examples/feedback.py` 可看[目标偏差和未执行动作的区别](examples/feedback.py)。

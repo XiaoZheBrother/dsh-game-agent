@@ -14,6 +14,40 @@ def task(*units, verbs=("move","attack"), **fields):
     return g
 
 
+@pytest.mark.parametrize("source", ["sampler", "writer", "late-writer"])
+@pytest.mark.parametrize("opens_at", [4, 5])
+def test_arrival_gate_applies_on_first_sighting_even_without_phases(lab, source, opens_at):
+    from types import SimpleNamespace
+    from test_game_formation import scene, unit
+
+    u, w = unit("u", 2, model="T"), unit("w", 3)
+    lab.rt.publish(scene(2, u))
+    spec = task(includeNew=dict(types=["Unit"], center={"x": 2, "y": 3}, radius=2, limit=1))
+    spec["when"]["test"] = {"path": ["frame"], "gte": opens_at}
+    lab.submit(tasks=[spec])
+    first = scene(4, u, w)
+
+    def observe_native():
+        with lab.rt.cv:
+            lab.local.preflight(SimpleNamespace(clearance=None), lab.rt.latest, first)
+
+    if source == "sampler":
+        lab.rt.publish(first)
+    elif source == "writer":
+        observe_native()
+        assert lab.local.view()["active"][0]["scope"]["units"] == ["u"]
+    lab.rt.publish(scene(5, u, w, targets=(hostile(),)))
+    if source == "late-writer":
+        observe_native()
+    allowed = ["u", "w"] if opens_at == 4 else ["u"]
+    assert lab.local.view()["active"][0]["scope"]["units"] == allowed
+    while lab.local.pending:
+        cast(lab)
+    if source != "late-writer":
+        assert lab.writes and lab.writes[0][2]["units"] == allowed
+    assert all(set(entry[2]["units"]) <= set(allowed) for entry in lab.writes)
+
+
 def test_unseen_attacker_never_grants_attack_but_can_reconsider_movement(lab):
     lab.submit(tasks=[task(targetTypes=["OTHER"])])
     lab.rt.publish(news(2, extra=[hostile()]))
