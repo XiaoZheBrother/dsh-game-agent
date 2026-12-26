@@ -32,7 +32,7 @@ def describe(driver, request, origin):
 
 
 def priority(job):
-    return (job.key.startswith("view/auto/"), not bool(job.viewer),
+    return (job.key.startswith("view/"), not bool(job.viewer),
             not (job.request.get("react", False) or getattr(job, "clearance", None)))
 
 

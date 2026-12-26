@@ -32,6 +32,7 @@ class Take:
     audio: bool = False
     started: float | None = None
     rendered: threading.Event = field(default_factory=threading.Event)
+    sample: object = None
 
     def valid_until(self, scene_ms=DEFAULT_SCENE_MS):
         if self.data["closing"] or self.data["scope"] != "scene":
@@ -198,6 +199,16 @@ class Narration:
         if row["closing"]:
             self.closing_done.set()
 
+    def _camera(self, take, status):
+        # Only an actual playback acknowledgement owns an on-air cue. A
+        # synthesized, held or subtitle-only line never commandeers a shot.
+        callback = getattr(self.rt, "camera_cue", None)
+        if callback and status != "starting" and (status != "playing" or take.audio):
+            try:
+                callback(take.data, take.sample, take.subjects, status)
+            except Exception as exc:  # A bad projection must not interrupt playback.
+                self._log(take, "camera-error", error=type(exc).__name__)
+
     def _read_player(self):
         try:
             ack = json.loads((self.root / "播报状态.json").read_text("utf8"))
@@ -213,6 +224,7 @@ class Narration:
         status = ack.get("status")
         self.has_player.set()
         self._log(take, "device", status=status, started=ack.get("started"))
+        self._camera(take, status)
         if status in ("starting", "playing"):
             self.review.pop(n, None)
             take.state = "playing"
@@ -243,7 +255,8 @@ class Narration:
         elif op == "add":
             data, sample, jobs, done = payload
             subjects = getattr(self.tools, "speech_subjects", lambda *a: ())(sample, jobs)
-            self.pending[data["step"]] = take = Take(data, jobs, set(map(str, subjects)), rendered=done)
+            self.pending[data["step"]] = take = Take(data, jobs, set(map(str, subjects)), rendered=done,
+                                                    sample=sample)
             self._log(take, "intent", subjects=sorted(take.subjects), linked=[j.key for j in jobs])
         elif op == "audio":
             take, priority, audio, message = payload

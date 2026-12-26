@@ -27,6 +27,76 @@ class Shot:
     reason: str
 
 
+@dataclass(frozen=True)
+class Cue:
+    session: str
+    step: int
+    start: float
+    ids: tuple
+    source: str
+
+
+def speech_subjects(projection, data, origin, subjects=()):
+    """Match an audible line to known subjects. Never read or synthesize orders."""
+    if data.get("closing") or data.get("scope") != "scene" or not origin:
+        return (), "none"
+    # Explicit [] means the speaker wants no help framing this line.
+    for key in ("focusIds", "whileVisible", "eventIds"):
+        if data.get(key) or (key == "focusIds" and key in data):
+            ids, source = data[key], key
+            break
+    else:
+        if subjects:
+            ids, source = sorted(subjects), "action"
+        else:
+            mention = getattr(projection, "mention", None)
+            ids = mention(data.get("text", ""), origin) if mention else ()
+            source = "on-screen"
+    if not ids:
+        return (), "none"
+    scene = projection.scene(origin)
+    if not scene:
+        return (), "none"
+    known = {s.uid for s in (*scene.friendly, *scene.opposing)}
+    if hasattr(projection, "visible_points"):
+        known.update(projection.visible_points(origin, ids))
+    return tuple(dict.fromkeys(str(i) for i in ids if str(i) in known))[:8], source
+
+
+def operational_views(steps, step, *, writes=()):
+    """Which settled pans are preconditions, not a new choice of shot?
+
+    Index only *within* this batch. Unknown tools, screen requests, a trailing
+    pan and direct camera commands retain their normal manual semantics.
+    """
+    previous, locators = None, set()
+    if not writes or not any(s.get("method") == "look" for s in steps):
+        return locators
+    for n, item in enumerate(steps, 1):
+        method = item["method"]
+        if method in {"wait", "monitor", "speak", "observe", "screen", "consult", "guide",
+                      "recall", "map", "history", "manual"}:
+            continue
+        parent = item.get("after")
+        if parent == "previous":
+            parent = previous
+        if parent and method in writes and not item.get("when") and not manual_pan(item):
+            locators.add(parent)
+        previous = f"{step}.{n}"
+    return {n for n, item in enumerate(steps, 1) if f"{step}.{n}" in locators
+            and item["method"] == "look" and item.get("params", {}).get("settle") is True}
+
+
+def manual_pan(step):
+    params = step.get("params") or {}
+    if step["method"] in ("look", "camera-follow") or params.get("action") == "camera":
+        return True
+    orders = params.get("orders") or []
+    return step["method"] == "batch" and any(
+        isinstance(o, dict) and o.get("action") == "camera" for o in orders
+    )
+
+
 def distance(a, b, size):
     return hypot((a[0] - b[0]) / size[0], (a[1] - b[1]) / size[1])
 
@@ -50,7 +120,7 @@ class Framing:
         # A submitted pan is not a new viewport. Always re-read the real center.
         self.last = now
 
-    def choose(self, scene, now, spoken=()):
+    def choose(self, scene, now, spoken=(), *, landmarks=None):
         center, size = scene.center, scene.size
         allies = {a.uid: (a.x, a.y) for a in scene.friendly}
         enemies = {a.uid: (a.x, a.y) for a in scene.opposing}
@@ -85,7 +155,18 @@ class Framing:
                 score += 1.6
             if best is None or score > best[0]:
                 best = (score, point, ids)
-        if best:
+        # A speaker can refer to subjects on opposite sides of the map.
+        # Keep the first known subject and only its close neighbours together.
+        # A distant hit does not silently redirect an in-progress sentence.
+        places = landmarks or {}
+        cues = [allies.get(k) or enemies.get(k) or places[k] for k in spoken
+                if k in allies or k in enemies or k in places]
+        if cues:
+            point = around([p for p in cues if distance(p, cues[0], size) <= 0.35])
+            if best and distance(best[1], point, size) <= 0.35:
+                point = around([point, best[1]])
+            reason = "commentary"
+        elif best:
             if not self.locked:
                 # Keep a margin for the opposite flank of a formation. Use
                 # the current composition as a reference, not a fixed base.
@@ -99,13 +180,9 @@ class Framing:
             reason = "engagement"
         else:
             self.locked = frozenset()
-            cues = [allies[k] for k in spoken if k in allies]
             if self.hit:
                 point = allies[max(self.hit, key=self.hit.get)]
                 reason = "damage"
-            elif cues:
-                point = cues[0]
-                reason = "commentary"
             else:
                 self.candidate = self.focus = None
                 return
@@ -124,9 +201,11 @@ class Framing:
         aim = []
         for i, s in enumerate(size):
             c = center[i]
-            keep = [p[i] for p in enemies.values() if abs(p[i] - c) <= 0.5 * s]
+            keep = [p[i] for p in enemies.values()
+                    if all(abs(p[j] - center[j]) <= 0.5 * size[j] for j in (0, 1))
+                    and (not cues or distance(p, point, size) <= 0.45)]
             a = point[i]
-            if best and self.coverage[i]:
+            if not cues and best and self.coverage[i]:
                 left, right, home = self.coverage[i]
                 # Reserve some breathing room in a broad defensive formation.
                 # Release it if the engagement actually moves out of that area.

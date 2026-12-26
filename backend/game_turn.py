@@ -4,7 +4,7 @@ Only a complete, step-addressed line can cross either boundary early. Ordinary
 JSON, reasoning text and unaddressed partial output never cause side effects.
 """
 
-VOICE_FIELDS = frozenset({"say", "speechMode", "whileVisible", "urgent", "eventIndex", "validForMs"})
+VOICE_FIELDS = frozenset({"say", "speechMode", "whileVisible", "focusIds", "urgent", "eventIndex", "validForMs"})
 COMMAND_FIELDS = frozenset(
     {
         "steps",

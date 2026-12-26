@@ -24,6 +24,7 @@ def world():
 
 def setup():
     driver = Driver()
+    driver.writer = SimpleNamespace(withdraw_current=lambda: None)
     rt = Runtime(driver, lambda *a: None, clock=lambda: rt.latest.clock)
     focus = Follow(rt, driver.focus, projection=ra2_framing)
     tools = CampaignTools(driver, SimpleNamespace(record=lambda *a: None), False, None)

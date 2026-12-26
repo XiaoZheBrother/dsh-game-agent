@@ -99,7 +99,10 @@ VOICE = """你就是正在玩游戏的大肥鱼，只由你决定有什么话想
 可以只看，也可以说，时机和说到哪由你决定。只交 JSON，沉默用 {}，想说时把第一人称原话放进 say。事件编号可用 eventIndex 对齐，必要时可提供 whileVisible、urgent、validForMs。对过去的真实感想可设 speechMode:"reflection"。screen:true 可要求下次附图，wait 可指定 durationMs 或 stopOn。不要提供操作。"""
 
 
-CAMERA = "\n自动导播会空闲时跟进交火。look 或 act(camera) 可手动取景，保留六秒。follow 选定编队将持续接管，空数组解除。"
+CAMERA = ("\n自动导播空闲时跟进交火。后续操作直接依赖的 settle:true 移镜只为定位，不解除跟拍。"
+          "单独 look、最后一个独立 look 或 act(camera) 手动取景保留六秒。follow 持续跟拍选定编队，空数组解除。")
+SPEECH_CAMERA = ("\n现场解说可选 focusIds 数组，按主体优先顺序给最多八个已知对象 ID。"
+                 "开口时导播再看现场，不影响发言。空数组不提示镜头。whileVisible 只用于必须仍看得见才能说的话。")
 
 
 def roles(actions, guide, timeline=None, *, auto_camera=False):
@@ -146,7 +149,7 @@ def roles(actions, guide, timeline=None, *, auto_camera=False):
             Role("base", shared + "\n" + base, controls=True,
                  scope=scope(BASE) + ("repair 传 params.unit。" if "repair" in actions else "")),
             Role("intel", INTEL, wake=changes | {"left-view"}, pictures=True),
-            Role("speaker", VOICE + ("\n现场解说时，whileVisible 里的可见对象 ID 也供导播参考。" if auto_camera else ""),
+            Role("speaker", VOICE + (SPEECH_CAMERA if auto_camera else ""),
                  speaks=True, wake=changes | {"receipt", "advice"}),
         ],
         "front",

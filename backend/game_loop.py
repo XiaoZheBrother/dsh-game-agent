@@ -8,6 +8,7 @@ import game_conditions
 import game_dispatch
 import game_updates
 from game_realtime import atomic, compact
+from game_framing import manual_pan, operational_views
 from game_turn import COMMAND_FIELDS, VOICE_FIELDS, InvalidEnvelope, Turn, unique
 from game_world import EventWindow, attribution, passive_roster_event, repeated_notice
 
@@ -169,9 +170,12 @@ def normalize_choice(value):
                 raise ValueError("Invalid time")
         if "after" in item and not isinstance(item["after"], str):
             raise ValueError("after must be a step ID")
-    for name in ("cancel", "follow", "whileVisible"):
+    for name in ("cancel", "follow", "whileVisible", "focusIds"):
         if name in value and value[name] is not None and not isinstance(value[name], list):
             raise ValueError("Expected an array for " + name)
+    focus = value.get("focusIds") or ()
+    if len(focus) > 8 or any(type(uid) not in (str, int) or not str(uid).strip() for uid in focus):
+        raise ValueError("focusIds expects up to eight object IDs")
     wait = value.get("wait") or {}
     if not isinstance(wait, dict) or not isinstance(wait.get("stopOn", []), list):
         raise TypeError("Invalid wait")
@@ -629,10 +633,12 @@ class Loop:
             "closing": closing,
             "whileVisible": list(map(str, answer.get("whileVisible") or [])),
         }
+        if "focusIds" in answer:
+            data["focusIds"] = list(map(str, answer.get("focusIds") or []))
+        if event is not None and isinstance(signal.get("ids"), (list, tuple)) and signal["ids"]:
+            data["eventIds"] = list(map(str, signal["ids"][:8]))
         self.defer(self.log, "现场原话", data)
         self.said.append(data)
-        if data["scope"] == "scene" and data["whileVisible"] and hasattr(self.rt, "camera_cue"):
-            self.rt.camera_cue(sample, data["whileVisible"])
         if self.voice and hasattr(self.voice, "offer"):
             self.voice.offer(data, sample, jobs)
         elif self.voice:
@@ -779,20 +785,19 @@ class Loop:
         wait = answer.get("wait") or {}
         queries = []
 
-        def manual_pan(step):
-            params = step.get("params") or {}
-            if step["method"] in ("look", "camera-follow") or params.get("action") == "camera":
-                return True
-            orders = params.get("orders") or []
-            return step["method"] == "batch" and any(
-                isinstance(o, dict) and o.get("action") == "camera" for o in orders
-            )
-
+        locators = set()
         if self.camera:
+            if not viewer and getattr(self.camera, "projection", None):
+                writes = getattr(self.camera.projection, "LOCATED_WRITES", ())
+                locators = operational_views(steps, self.step, writes=writes)
+            manual = any(n not in locators and manual_pan(x) and not x.get("when") and not x.get("after")
+                         for n, x in enumerate(steps, 1))
             if "follow" in answer:
                 self.follow_version += 1
                 self.camera.change(answer["follow"] or [])
-            elif any(manual_pan(x) and not x.get("when") and not x.get("after") for x in steps):
+                if manual and answer["follow"] and getattr(self.camera, "projection", None):
+                    self.camera.keep_manual()
+            elif manual:
                 self.follow_version += 1
                 self.camera.change([])
         prior = None
@@ -814,14 +819,21 @@ class Loop:
                 item["after"] = prior
             key = f"{self.step}.{n}"
             job = self.rt.enqueue(key, item, sample, observed_cursor=self.observed_cursor, viewer=viewer)
-            if (self.camera and manual_pan(item) and "follow" not in answer
-                    and (item.get("when") or item.get("after"))):
-                def release(version=self.follow_version):
+            if self.camera and n not in locators and manual_pan(item):
+                deferred = item.get("when") or item.get("after")
+                renew = getattr(self.camera, "projection", None)
+
+                def release(version=self.follow_version, keep="follow" in answer or not deferred):
                     # A newer follow request may arrive while the driver is writing.
                     if version == self.follow_version:
-                        self.follow_version += 1
-                        self.camera.change([])
-                job.release_follow = release
+                        if keep:
+                            self.camera.keep_manual()
+                        else:
+                            # Only a new actor intention invalidates callbacks.
+                            # Later shots in this batch still own their hold.
+                            self.camera.change([])
+                if renew or (deferred and "follow" not in answer):
+                    job.release_follow = release
             order.append(job)
             prior = key
         return order, wait, queries

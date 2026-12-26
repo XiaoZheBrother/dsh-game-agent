@@ -120,6 +120,7 @@ class Work:
     ready_at: float | None = None
     ready_tick: int | None = None
     release_follow: Callable[[], None] | None = None
+    view_valid: Callable[[], bool] | None = None
     clearance: Callable[[], str | None] | None = None
     observation_guard: Callable[[Sample], str | None] | None = None
     yield_to: str | None = None
@@ -161,6 +162,7 @@ class Runtime:
         self.by_id, self.threads = {}, []
         self.sequence = count(1)  # Serialize arming vs trigger even between identical snapshots.
         self.last_control = 0
+        self.view_revision = 0
         self.samples = 0
         self.progress = Progress(driver)
         self.priority_after = 0
@@ -215,6 +217,9 @@ class Runtime:
             if old and sample.tick < old.tick:
                 self.emit("late-observation", tick=sample.tick)
                 return
+            if old and old.world.get("viewport") != sample.world.get("viewport"):
+                # A -> B -> A may happen entirely between two director ticks.
+                self.view_revision += 1
             self.latest = sample
             # A native helper may already be between Python's final
             # preflight and send. Signal loss before any observer/disk I/O.
@@ -263,9 +268,22 @@ class Runtime:
                     continue
                 running = job.plan.pieces and job.selected
                 if not running and (not job.request.get("react") or job.request.get("after")):
-                    continue
+                    # Probe other eligible work only when an actual camera
+                    # write is in flight. Dormant chains remain untouched.
+                    if not (self.active and not self.active.withdrawn
+                            and self.active.key.startswith("view/") and job.yield_to is None):
+                        continue
+                    if parent_key := job.request.get("after"):
+                        parent = self.by_id.get(parent_key)
+                        if (not parent or not parent.finished.is_set()
+                                or parent.receipt.get("status") not in {"submitted", "confirmed", "observed"}
+                                or job.request.get("afterArrival") and parent.progress_end != "arrived"):
+                            continue
                 try:
-                    if self._note_ready(job, self._ready(job, self.clock())) or not running:
+                    ready = self._note_ready(job, self._ready(job, self.clock()))
+                    if ready:
+                        self._yield_camera(job)
+                    if ready or not running:
                         continue
                 except (KeyError, TypeError, ValueError):
                     if not running:
@@ -365,6 +383,7 @@ class Runtime:
             if not self.pending and self.active is None:
                 self.served.clear()
             (self.pending.appendleft if priority else self.pending.append)(job)
+            self._yield_camera(job)
             self.cv.notify_all()
             return job
 
@@ -406,6 +425,12 @@ class Runtime:
             stop = getattr(self.driver, "withdraw_current", None)
             if stop:
                 stop()
+
+    def _yield_camera(self, incoming):
+        """Close the native pre-send race without rewriting submitted receipts."""
+        if (self.active and self.active.key.startswith("view/") and not incoming.withdrawn
+                and not incoming.key.startswith("view/")):
+            self._withdraw_active("camera yielded to a new order")
 
     def cancel(self, keys, reason="actor-cancelled"):
         with self.cv:
@@ -490,16 +515,41 @@ class Runtime:
         if sample.world.get("viewport") != job.origin.world.get("viewport"):
             return "camera has moved"
 
+    def camera_reserved(self, shot=None):
+        """Read under cv. A camera never evaluates or consumes trigger state."""
+        if shot is not None and self.last_control > shot.registered:
+            return True
+        for other in self.pending:
+            if other.key.startswith("view/"):
+                if shot is None:
+                    return True
+                continue
+            if other.withdrawn:
+                continue
+            if other.observation_guard:
+                return True
+            parent = self.by_id.get(other.request.get("after"))
+            if parent and not parent.finished.is_set():
+                # A dormant chain can live for the whole match. Its first
+                # eligible write reserves the view, not all its successors.
+                continue
+            # A fresh conditional order can already be eligible before publish()
+            # stamps ready_at. Leave its first check to the normal writer.
+            if (other.ready_at is not None or not other.request.get("when")
+                    or (shot is not None and other.registered > shot.registered)):
+                return True
+        return False
+
     def interruption(self, job):
         """An actor can withdraw unsubmitted work on events of its own choosing."""
         if job.withdrawn:
             return job.withdrawn
-        if job.key.startswith("view/auto/"):
+        if job.key.startswith("view/"):
             with self.cv:
-                if self.last_control > job.registered or any(
-                    j.registered > job.registered and not j.request.get("when") for j in self.pending
-                ):
+                if self.camera_reserved(job):
                     return "camera yielded to a new order"
+                if job.view_valid and not job.view_valid():
+                    return "camera cue changed"
                 if reason := self._camera_change(job, self.latest):
                     return reason
         if job.clearance:
@@ -596,7 +646,7 @@ class Runtime:
                     job.selected = next(self.sequence)
                     if "branch" in req:
                         self.branch_winners[job.key.rpartition(".")[0], req["branch"]] = job.key
-                if not job.key.startswith("view/auto/"):
+                if not job.key.startswith("view/"):
                     self.last_control = job.selected
                 return job, self.latest
 
@@ -636,7 +686,7 @@ class Runtime:
 
             # A direct order can see a roster break while the first grant
             # is still being prepared. Record that edge even with no leases.
-            auto_pan = job.key.startswith("view/auto/")
+            auto_pan = job.key.startswith("view/")
             if self.delegation or auto_pan or self.guard_for:
                 def check_sample(current):
                     with self.cv:

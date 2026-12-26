@@ -913,7 +913,7 @@ def run_owned(args):
                 + compact(memory)
             )
         if auto_camera and not team_mode:
-            intro += ra2_crew.CAMERA
+            intro += ra2_crew.CAMERA + ra2_crew.SPEECH_CAMERA
         if driver.player_ui:
             intro += ra2_selection.MANUAL
             tools.manual += ra2_selection.MANUAL
@@ -1202,6 +1202,14 @@ def run_owned(args):
             if rt.samples:
                 atomic(root / "战场足迹.json", driver.timeline.read())
                 atomic(root / "指标.json", summarize(root))
+                if auto_camera and rt.result and not rt.fault:
+                    # The move/return pair can only be confirmed retrospectively.
+                    # This never delays gameplay or changes the raw recording.
+                    try:
+                        import ra2_program
+                        atomic(root / "导播轨迹.json", ra2_program.review(root))
+                    except (OSError, EOFError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
+                        print("Camera review unavailable:", type(exc).__name__, flush=True)
         if rt.result and not rt.fault and campaign and campaign.board:
             try:
                 campaign.finish(root)
